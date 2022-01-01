@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+from fla.backends import TritonAscendBackend
+
 from .chunk import chunk_triadic_gdn
 from .fused_recurrent import fused_recurrent_triadic_gdn
 from .naive import naive_chunk_triadic_gdn, naive_recurrent_triadic_gdn
@@ -15,3 +17,6 @@ __all__ = [
     "naive_chunk_triadic_gdn",
     "naive_recurrent_triadic_gdn",
 ]
+
+if TritonAscendBackend.is_available():
+    from fla.ops.triadic_gdn.backends import triton_ascend  # noqa: F401
