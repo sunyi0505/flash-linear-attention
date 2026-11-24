@@ -42,7 +42,8 @@ from fla.ops.gated_delta_rule.chunk_bwd_wy import (
 )
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
-from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, is_ascend_950
+from fla.utils.ascend_ub_manager import get_npu_properties
 
 # finalize_k / a2 keep a conservative 4.5x slab (BK=256 overflows 192KB UB);
 # kv reuses K/V slabs in-place so 2.25x allows BK=BV=256 to compile.
@@ -66,6 +67,8 @@ def chunk_gated_delta_rule_bwd_kernel_wy_kv_npu(
     G_T_CONTIG: tl.constexpr, BETA_T_CONTIG: tl.constexpr,
     DG_T_CONTIG: tl.constexpr, DB_T_CONTIG: tl.constexpr,
     G_EXP_PRECOMP: tl.constexpr, MASK_DMA: tl.constexpr,
+    SPLIT_LOAD_MASK: tl.constexpr,
+    TRANSPOSE_DA: tl.constexpr = False,
 ):
     """K/V backward stage on a 1D Cube core-grid.
 
@@ -115,10 +118,15 @@ def chunk_gated_delta_rule_bwd_kernel_wy_kv_npu(
             A + (bos * HV + i_h) * BT, row_base, o_t[:, None], HV * BT, not MASK_DMA,
         ) + o_i[None, :]
 
-        b_b = mload(p_b, m_t, MASK_DMA).to(tl.float32)
+        b_b = tl.load(p_b)
         b_db = tl.zeros([BT], dtype=tl.float32)
-        b_dA = tl.zeros([BT, BT], dtype=tl.float32)
-        b_A = tl.trans(mload(p_A, m_p_AT, MASK_DMA)).to(tl.float32)
+        b_dAT = tl.zeros([BT, BT], dtype=tl.float32)
+        if MASK_DMA:
+            b_b = tl.where(m_t, b_b, 0)
+            b_AT = tl.where(m_t[:, None] & m_t[None, :], tl.load(p_A), 0)
+            b_A = tl.trans(b_AT)
+        else:
+            b_A = tl.trans(tl.load(p_A))
 
         if USE_G:
             if G_T_CONTIG:
@@ -143,26 +151,24 @@ def chunk_gated_delta_rule_bwd_kernel_wy_kv_npu(
             p_dw = add_token_rows(dw_ptr, row_base, o_t[:, None], HV * K, not MASK_DMA) + o_k[None, :]
             b_k = mload(p_k, m_p_k, MASK_DMA)
             b_dw = mload(p_dw, m_p_k, MASK_DMA)
-            # First dot clobbers b_dw; keep a copy for the dk dot.
-            b_dw_c = b_dw + 0.0
-            b_A_c = b_A.to(b_dw.dtype) + 0.0
             if USE_G:
-                b_kbg = (b_k.to(tl.float32) * b_bg[:, None]).to(b_k.dtype)
+                b_kbg = b_k * b_bg[:, None]
             else:
-                b_kbg = (b_k.to(tl.float32) * b_b[:, None]).to(b_k.dtype)
-            # Explicit transpose, then dot. Nested tl.trans() inside tl.dot
-            # miscompiles in this kernel on triton-ascend.
-            b_kbg_T = tl.trans(b_kbg)
-            b_dA = tl.dot(b_dw, b_kbg_T, b_dA, allow_tf32=False)
-            b_dkbg = tl.dot(b_A_c, b_dw_c, allow_tf32=False).to(tl.float32)
-            b_k_f = b_k.to(tl.float32)
+                b_kbg = b_k * b_b[:, None]
+            if TRANSPOSE_DA:
+                # independent Cube accumulators avoid dA feedback across the interleaved gradient dots
+                b_dAT += tl.trans(tl.dot(b_dw, tl.trans(b_kbg).to(b_dw.dtype), allow_tf32=False))
+            else:
+                b_dw_T = tl.trans(b_dw)
+                b_dAT += tl.dot(b_kbg.to(b_dw.dtype), b_dw_T, allow_tf32=False)
+            b_dkbg = tl.dot(b_A, b_dw, allow_tf32=False)
             if USE_G:
                 b_dk = b_dkbg * b_bg[:, None]
-                b_db += b_g_exp * tl.sum(b_dkbg * b_k_f, 1)
-                b_dg += tl.sum(b_dkbg * b_kbg.to(tl.float32), 1)
+                b_db += tl.sum(b_dkbg * b_k * b_g_exp[:, None], 1)
+                b_dg += tl.sum(b_dkbg * b_kbg, 1)
             else:
                 b_dk = b_dkbg * b_b[:, None]
-                b_db += tl.sum(b_dkbg * b_k_f, 1)
+                b_db += tl.sum(b_dkbg * b_k, 1)
             mstore(p_dk, b_dk.to(p_dk.dtype.element_ty), m_p_k, MASK_DMA)
 
         v_ptr = v + (bos * HV + i_h) * V
@@ -175,23 +181,31 @@ def chunk_gated_delta_rule_bwd_kernel_wy_kv_npu(
             p_v = add_token_rows(v_ptr, row_base, o_t[:, None], HV * V, not MASK_DMA) + o_v[None, :]
             p_dv = add_token_rows(dv_ptr, row_base, o_t[:, None], HV * V, not MASK_DMA) + o_v[None, :]
             p_du = add_token_rows(du_ptr, row_base, o_t[:, None], HV * V, not MASK_DMA) + o_v[None, :]
-            b_v = mload(p_v, m_p_v, MASK_DMA)
-            b_du = mload(p_du, m_p_v, MASK_DMA)
-            b_du_c = b_du + 0.0
-            b_A_c = b_A.to(b_du.dtype) + 0.0
-            b_vb = (b_v.to(tl.float32) * b_b[:, None]).to(b_v.dtype)
-            b_vb_T = tl.trans(b_vb)
-            b_dA = tl.dot(b_du, b_vb_T, b_dA, allow_tf32=False)
-            b_dvb = tl.dot(b_A_c, b_du_c, allow_tf32=False).to(tl.float32)
-            b_v_f = b_v.to(tl.float32)
+            if SPLIT_LOAD_MASK:
+                b_v = mload(p_v, m_v[None, :], MASK_DMA)
+                b_du = mload(p_du, m_v[None, :], MASK_DMA)
+                if MASK_DMA:
+                    b_v = tl.where(m_p_v, b_v, 0)
+                    b_du = tl.where(m_p_v, b_du, 0)
+            else:
+                b_v = mload(p_v, m_p_v, MASK_DMA)
+                b_du = mload(p_du, m_p_v, MASK_DMA)
+            b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
+            if TRANSPOSE_DA:
+                b_dAT += tl.trans(tl.dot(b_du, tl.trans(b_vb), allow_tf32=False))
+            else:
+                b_du_T = tl.trans(b_du)
+                b_dAT += tl.dot(b_vb, b_du_T, allow_tf32=False)
+            b_dvb = tl.dot(b_A, b_du, allow_tf32=False)
             b_dv = b_dvb * b_b[:, None]
-            b_db += tl.sum(b_dvb * b_v_f, 1)
+            b_db += tl.sum(b_dvb * b_v, 1)
             mstore(p_dv, b_dv.to(p_dv.dtype.element_ty), m_p_v, MASK_DMA)
 
         p_dA = add_token_rows(
             dA + (bos * HV + i_h) * BT, row_base, o_t[:, None], HV * BT, not MASK_DMA,
         ) + o_i[None, :]
-        mstore(p_dA, tl.trans(b_dA).to(p_dA.dtype.element_ty), m_p_AT, MASK_DMA)
+        # The following stages consume dA^T in token-major storage.
+        mstore(p_dA, b_dAT.to(p_dA.dtype.element_ty), m_p_AT, MASK_DMA)
         mstore(p_db, b_db.to(p_db.dtype.element_ty), m_t, MASK_DMA)
         if USE_G:
             if DG_T_CONTIG:
@@ -249,7 +263,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_mask_dot1_npu(
         b_dAT = b_dAT * scale[:, None]
     m_T = (o_i[None, :] > o_i[:, None]) & (m_t[:, None] & m_t[None, :])
     b_dAT = tl.where(m_T, b_dAT, 0)
-    b_outT = tl.dot(b_AT, b_dAT, allow_tf32=False)
+    b_outT = tl.dot(b_AT.to(A.dtype.element_ty), b_dAT.to(A.dtype.element_ty), allow_tf32=False)
     if MASK_DMA:
         tl.store(p_out, b_outT.to(p_out.dtype.element_ty), mask=m_t[:, None])
     else:
@@ -263,6 +277,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu(
     HV: tl.constexpr, BT: tl.constexpr,
     IS_VARLEN: tl.constexpr, MASK_DMA: tl.constexpr,
     NT_OFFSET: tl.constexpr, BH_OFFSET: tl.constexpr,
+    g=None, G_T_CONTIG: tl.constexpr = False, FUSE_GATE: tl.constexpr = False,
 ):
     i_t = tl.program_id(0) + NT_OFFSET
     i_bh = tl.program_id(1) + BH_OFFSET
@@ -300,9 +315,18 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu(
     if MASK_DMA:
         b_AT = b_AT * scale[:, None]
         b_dAT = b_dAT * scale[:, None]
-    b_outT = tl.dot(b_dAT, b_AT, allow_tf32=False)
+    b_outT = tl.dot(b_dAT.to(A.dtype.element_ty), b_AT.to(A.dtype.element_ty), allow_tf32=False)
     m_T = (o_i[None, :] > o_i[:, None]) & (m_t[:, None] & m_t[None, :])
     b_outT = tl.where(m_T, -b_outT, 0)
+    if FUSE_GATE:
+        if G_T_CONTIG:
+            g_ptr = get_gate_base(g, bos, i_b, i_h, T, HV, IS_VARLEN)
+            p_g = g_ptr + row_base + o_t
+        else:
+            p_g = g + bos * HV + i_h + (row_base + o_t) * HV
+        b_g = tl.load(p_g).to(tl.float32)
+        b_prod = b_outT * exp2(b_g[None, :] - b_g[:, None])
+        b_outT = tl.where(b_prod == b_prod, b_prod, 0.0)
     if MASK_DMA:
         tl.store(p_out, b_outT.to(dA_out.dtype.element_ty), mask=m_t[:, None])
     else:
@@ -360,10 +384,11 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_gate_npu(
             p_g = (g + (bos * HV + i_h) + row_base * HV) + o_t * HV
         p_dA = (
             dA_out + (bos * HV + i_h) * BT + row_base * (HV * BT)
-        ) + o_t[None, :] * (HV * BT) + o_i[:, None]
+        ) + o_t[:, None] * (HV * BT) + o_i[None, :]
         b_g = tl.load(p_g).to(tl.float32)
         b_dA = tl.load(p_dA).to(tl.float32)
-        b_prod = b_dA * exp2(b_g[:, None] - b_g[None, :])
+        # Transpose the logical tile so the last DMA axis stays contiguous.
+        b_prod = b_dA * exp2(b_g[None, :] - b_g[:, None])
         b_dA = tl.where(b_prod == b_prod, b_prod, 0.0)
         tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty))
 
@@ -380,6 +405,8 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu(
     BT: tl.constexpr, BK: tl.constexpr,
     IS_VARLEN: tl.constexpr, BETA_T_CONTIG: tl.constexpr, DB_T_CONTIG: tl.constexpr,
     MASK_DMA: tl.constexpr, MASK_T: tl.constexpr,
+    DIRECT_DA: tl.constexpr = False,
+    dg=None, FUSE_DG: tl.constexpr = False, DG_T_CONTIG: tl.constexpr = False,
 ):
     T_seq = T
     core_id = tl.program_id(0)
@@ -422,7 +449,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu(
             else:
                 p_db = db + (bos * HV + i_h) + o_safe * HV
             p_dA = dA_out + (bos * HV + i_h) * BT + o_i[:, None] + o_safe[None, :] * (HV * BT)
-            b_b = tl.where(m_t, tl.load(p_b).to(tl.float32), 0)
+            b_b = tl.where(m_t, tl.load(p_b), 0)
             b_db = tl.where(m_t, tl.load(p_db).to(tl.float32), 0)
             b_dA = tl.where(m_t[None, :], tl.load(p_dA).to(tl.float32), 0)
         else:
@@ -438,33 +465,42 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu(
             p_dA = add_token_rows(
                 dA_out + (bos * HV + i_h) * BT, row_base, o_t[None, :], HV * BT, True,
             ) + o_i[:, None]
-            b_b = mload(p_b, m_t, MASK_DMA).to(tl.float32)
+            b_b = mload(p_b, m_t, MASK_DMA)
             b_db = mload(p_db, m_t, MASK_DMA).to(tl.float32)
             b_dA = mload(p_dA, m_t[None, :], MASK_DMA).to(tl.float32)
 
+        if FUSE_DG:
+            tl.static_assert(not MASK_T and not MASK_DMA)
+            b_A2 = tl.zeros((BT, BT), tl.float32)
+        # match CUDA dot operands while retaining FP32 accumulation and epilogue arithmetic
+        b_dA = b_dA.to(k.dtype.element_ty)
         for i_k in range(tl.cdiv(K, BK)):
             o_k = i_k * BK + tl.arange(0, BK)
             m_k = (o_k >= 0) & (o_k < K)
             m_p_k = m_t[:, None] & m_k[None, :]
             if MASK_T:
                 p_k = k + (bos * H + i_h // (HV // H)) * K + o_safe[:, None] * (H * K) + o_k[None, :]
-                b_k = tl.where(m_t[:, None] & m_k[None, :], tl.load(p_k, mask=m_k[None, :], other=0).to(tl.float32), 0)
+                b_k = tl.where(m_t[:, None] & m_k[None, :], tl.load(p_k, mask=m_k[None, :], other=0), 0)
             else:
                 p_k = add_token_rows(
                     k + (bos * H + i_h // (HV // H)) * K, row_base, o_t[:, None], H * K, True,
                 ) + o_k[None, :]
-                b_k = mload(p_k, m_p_k, MASK_DMA).to(tl.float32)
+                b_k = mload(p_k, m_p_k, MASK_DMA)
             if MASK_T:
                 p_dk = dk + (bos * HV + i_h) * K + o_t[:, None] * (HV * K) + o_k[None, :]
             else:
                 p_dk = add_token_rows(
                     dk + (bos * HV + i_h) * K, row_base, o_t[:, None], HV * K, True,
                 ) + o_k[None, :]
-            b_kb = b_k * b_b[:, None]
-            # lhs dot consumes its copy; the original dA stays for the rhs dot.
-            b_dA_lhs = b_dA + 0.0
+            b_kb = (b_k * b_b[:, None]).to(b_dA.dtype)
+            if DIRECT_DA:
+                # preserve the shared dot operand without introducing an arithmetic copy
+                b_dA_lhs = b_dA
+            else:
+                b_dA_lhs = (b_dA + 0.0).to(b_dA.dtype)
             b_dkb = tl.dot(b_dA_lhs, b_k, allow_tf32=False)
-            b_dk = b_dkb * b_b[:, None] + tl.trans(tl.dot(tl.trans(b_kb), b_dA, allow_tf32=False))
+            # keep both Cube outputs in token-major order to avoid transposing the larger K slab
+            b_dk = b_dkb * b_b[:, None] + tl.dot(tl.trans(b_dA), b_kb, allow_tf32=False)
             if MASK_T:
                 # Cube dots leave NaN in padded token rows. Drop them before the
                 # db reduction; a multiply would keep NaN (NaN * 0 stays NaN).
@@ -480,10 +516,22 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu(
                 b_dk += mload(p_dk, m_p_k, MASK_DMA).to(tl.float32)
             b_db += tl.sum(b_dkb * b_k, 1)
             mstore(p_dk, b_dk.to(p_dk.dtype.element_ty), m_p_k, MASK_DMA)
+            if FUSE_DG:
+                b_A2 = tl.dot(b_k, tl.trans(b_k), b_A2, allow_tf32=False)
 
         if MASK_T:
             b_db = tl.where(m_t, b_db, 0)
         mstore(p_db, b_db.to(p_db.dtype.element_ty), m_t, MASK_DMA)
+        if FUSE_DG:
+            b_prod = b_dA * (b_A2 * b_b[:, None])
+            if DG_T_CONTIG:
+                dg_ptr = get_gate_base(dg, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
+                p_dg = get_row_ptr(dg_ptr, row_base, o_t, True, HV, True)
+            else:
+                p_dg = add_token_rows(dg + (bos * HV + i_h), row_base, o_t, HV, True)
+            b_dg = tl.load(p_dg).to(tl.float32)
+            b_dg += tl.sum(b_prod, 1) - tl.sum(b_prod, 0)
+            tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty))
 
 
 @triton.jit(do_not_specialize=['T'])
@@ -553,17 +601,15 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu(
         m_k = (o_k >= 0) & (o_k < K)
         if MASK_T:
             p_k = k + (bos * H + i_h // (HV // H)) * K + o_safe[:, None] * (H * K) + o_k[None, :]
-            b_k = tl.where(m_t[:, None] & m_k[None, :], tl.load(p_k, mask=m_k[None, :], other=0).to(tl.float32), 0)
-            b_k_c = b_k + 0.0
-            b_A2 = tl.dot(b_k, tl.trans(b_k_c), b_A2, allow_tf32=False)
+            b_k = tl.where(m_t[:, None] & m_k[None, :], tl.load(p_k, mask=m_k[None, :], other=0), 0)
+            b_A2 = tl.dot(b_k, tl.trans(b_k), b_A2, allow_tf32=False)
         else:
             m_p_k = m_t[:, None] & m_k[None, :]
             p_k = add_token_rows(
                 k + (bos * H + i_h // (HV // H)) * K, row_base, o_t[:, None], H * K, True,
             ) + o_k[None, :]
-            b_k = mload(p_k, m_p_k, MASK_DMA).to(tl.float32)
-            b_k_c = b_k + 0.0
-            b_A2 = tl.dot(b_k, tl.trans(b_k_c), b_A2, allow_tf32=False)
+            b_k = mload(p_k, m_p_k, MASK_DMA)
+            b_A2 = tl.dot(b_k, tl.trans(b_k), b_A2, allow_tf32=False)
     if MASK_T:
         b_A2 = tl.where(m_t[:, None] & m_t[None, :], b_A2, 0)
     b_A2 *= b_b[:, None]
@@ -571,7 +617,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu(
         b_dA = tl.where(m_t[None, :], tl.load(p_dA).to(tl.float32), 0)
     else:
         b_dA = mload(p_dA, m_t[None, :], MASK_DMA).to(tl.float32)
-    b_prod = b_dA * b_A2
+    b_prod = b_dA.to(k.dtype.element_ty) * b_A2
     if MASK_T:
         # Both row and column sums run over the padded token axis.
         b_prod = tl.where(m_t[:, None] & m_t[None, :], b_prod, 0)
@@ -582,6 +628,49 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu(
     if MASK_T:
         b_dg = tl.where(m_t, b_dg, 0)
     mstore(p_dg, b_dg.to(p_dg.dtype.element_ty), m_t, MASK_DMA)
+
+
+_wy_kv_core = chunk_gated_delta_rule_bwd_kernel_wy_kv_npu.fn
+_wy_finalize_core = chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu.fn
+
+
+@triton.jit(do_not_specialize=['T', 'task_num', 'num_core'])
+def prepare_wy_repr_bwd_fused_kernel(
+    k, v, beta, g, g_exp, A, dw, du, dk, dv, db, dg, dA_scr, dA_out,
+    T, task_num, num_core, H: tl.constexpr,
+):
+    # each core owns the same chunk/head tasks through all three stages.
+    _wy_kv_core(
+        k, v, beta, g_exp, A, dw, du, dA_scr, dk, dv, db, dg,
+        None, None, T, 1, task_num, num_core,
+        H=H, HV=H, K=128, V=128, BT=64, BK=128, BV=128,
+        USE_G=True, IS_VARLEN=False, G_T_CONTIG=True, BETA_T_CONTIG=True,
+        DG_T_CONTIG=True, DB_T_CONTIG=True, G_EXP_PRECOMP=True, MASK_DMA=False,
+        SPLIT_LOAD_MASK=True, TRANSPOSE_DA=False,
+    )
+    rows = tl.arange(0, 64)
+    upper = rows[None, :] > rows[:, None]
+    for task in tl.range(tl.program_id(0), task_num, num_core):
+        chunk = (task // H).to(tl.int64)
+        head = (task % H).to(tl.int64)
+        tokens = chunk * 64 + rows
+        offsets = (tokens[:, None] * H + head) * 64 + rows[None, :]
+        at = tl.load(A + offsets).to(tl.float32)
+        dat = tl.where(upper, tl.load(dA_scr + offsets).to(tl.float32), 0)
+        at = at.to(A.dtype.element_ty)
+        mid = tl.dot(at, dat.to(A.dtype.element_ty), allow_tf32=False)
+        result = tl.dot(mid.to(A.dtype.element_ty), at, allow_tf32=False)
+        result = tl.where(upper, -result, 0)
+        gates = tl.load(g + head * T + tokens).to(tl.float32)
+        result *= exp2(gates[None, :] - gates[:, None])
+        result = tl.where(result == result, result, 0)
+        tl.store(dA_out + offsets, result)
+    _wy_finalize_core(
+        k, beta, dA_out, dk, db, None, None, T, 1, task_num, num_core,
+        H=H, HV=H, K=128, BT=64, BK=64, IS_VARLEN=False,
+        BETA_T_CONTIG=True, DB_T_CONTIG=True, MASK_DMA=False, MASK_T=False,
+        dg=dg, FUSE_DG=True, DG_T_CONTIG=True,
+    )
 
 
 @register(chunk_gated_delta_rule_bwd_wy, backend=TritonAscendBackend)
@@ -639,34 +728,65 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     BK = get_wy_block_size(BT, K, PREPARE_BWD_KV_MEM_MULT, MAX_TILE_BWD_KV)
     BV = get_wy_block_size(BT, V, PREPARE_BWD_KV_MEM_MULT, MAX_TILE_BWD_KV)
     # MASK_T keeps the clamped index, the select, and a second dA. BK=128 then
-    # asks for 246272 B. Aligned launches keep BK=128.
+    # asks for 246272 B. Aligned launches permit BK=128.
     fin_max = 64 if mask_time else MAX_TILE_BWD
     BK_FIN = get_wy_block_size(BT, K, PREPARE_BWD_K_MEM_MULT, fin_max)
+    # a smaller aligned slab leaves UB space for overlapping Cube and Vector work on 950
+    pipeline_finalize_k = is_ascend_950 and not mask_time and BT == 64 and K >= 128 and K % 64 == 0
+    BK_FIN_K = min(BK_FIN, 64) if pipeline_finalize_k else BK_FIN
     use_g = g is not None
+    task_num = NT * B * HV
+    fuse_finalize_dg = (
+        is_ascend_950 and use_g and not is_varlen and not mask_time and BT == 64 and K_orig == K and K in (128, 256)
+        and ((K == 128 and V_orig == V == 128) or (K == 256 and H == HV))
+        and k.dtype in (torch.bfloat16, torch.float16) and BK_FIN >= 128
+        and task_num >= get_npu_properties()['num_aicore']
+    )
+    if fuse_finalize_dg:
+        BK_FIN_K = 64 if K == 128 else 128
 
     dk = k.new_empty(B, T, HV, K)
     dv = torch.empty_like(v)
-    db, db_t_contig = allocate_time_buffer(B, T, HV, dtype=beta.dtype, device=k.device)
+    # stage boundaries must not round the running scalar gradients before their final contributions
+    db, db_t_contig = allocate_time_buffer(B, T, HV, dtype=torch.float32, device=k.device)
     beta_arg, beta_t_contig = prepare_beta_input(beta, HV)
     dg, dg_t_contig = None, False
     g_gate, g_t_contig = None, False
     g_k_arg = k
     g_exp_precomp = False
     if use_g:
-        dg, dg_t_contig = allocate_time_buffer(B, T, HV, dtype=g.dtype, device=k.device)
+        dg, dg_t_contig = allocate_time_buffer(B, T, HV, dtype=torch.float32, device=k.device)
         g_gate, g_t_contig = prepare_gate_input(g, HV)
         g_k_arg = g_gate
         if not is_varlen:
-            g_k_arg = torch.exp2(g_gate.float()).to(g_gate.dtype)
+            g_k_arg = torch.exp2(g_gate.float())
             g_exp_precomp = True
     dg_arg = dg if use_g else beta
     dA_scr = torch.empty_like(A, dtype=torch.float32)
-    dA_mid = torch.empty_like(A, dtype=torch.float32)
     dA_out = torch.empty_like(A, dtype=torch.float32)
+    # graph replay amortizes launches and favors the independently pipelined stages.
+    if (
+        is_ascend_950 and B == 1 and 512 <= T <= 1024 and not is_varlen and not mask_time
+        and BT == 64 and K_orig == V_orig == K == V == 128 and H == HV and HV > 1
+        and k.dtype == v.dtype == dw.dtype == du.dtype == torch.bfloat16
+        and use_g and g.dtype == torch.float32 and fuse_finalize_dg
+        and not torch.npu.is_current_stream_capturing()
+    ):
+        num_core = get_npu_properties()['num_aicore']
+        prepare_wy_repr_bwd_fused_kernel[(num_core,)](
+            k, v, beta_arg, g_gate, g_k_arg, A, dw, du, dk, dv, db, dg, dA_scr, dA_out,
+            T, task_num, num_core, H=H,
+            **ascend_disable_dynamiccv(),
+            hfusion_enable_multiple_consumer_fusion=True,
+            **ascend_compile_kwargs(),
+        )
+        return dk, dv, db.transpose(1, 2).contiguous().to(beta.dtype), dg.transpose(1, 2).contiguous().to(g.dtype)
+    dA_mid = torch.empty_like(A, dtype=torch.float32)
 
     mask_dma = need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens)
-    mask_fin = need_dma_mask(T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens)
+    mask_fin_k = need_dma_mask(T, BT, K, BK_FIN_K, K, BK_FIN_K, is_varlen, cu_seqlens)
     mask_time = time_axis_needs_mask(T, BT, cu_seqlens)
+    fuse_da_gate = is_ascend_950 and use_g and not is_varlen and not mask_time and BT == 64
     base = dict(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -675,10 +795,25 @@ def chunk_gated_delta_rule_bwd_wy_npu(
         IS_VARLEN=is_varlen,
     )
     core_base = dict(B=B, **base)
-    task_num = NT * B * HV
+    optimize_kv = (
+        is_ascend_950 and not mask_dma and BT == 64 and K == V == 256
+        and k.dtype in (torch.bfloat16, torch.float16) and v.dtype == k.dtype
+    )
+    kv_compile_kwargs = {'hfusion_enable_multiple_consumer_fusion': True} if optimize_kv else {}
+    if (
+        is_ascend_950 and not is_varlen and not mask_dma and BT == 64 and K == V == BK == BV and K in (128, 256)
+        and k.dtype in (torch.bfloat16, torch.float16) and v.dtype == k.dtype
+        and (K == 128 or k.dtype == torch.bfloat16)
+    ):
+        # two workspace slots overlap Cube output transfers without dynamic CV's extra live slabs
+        # cap 256-wide slabs to leave UB room for both slots
+        BK = BV = 128
+        kv_compile_kwargs.update(ascend_compile_kwargs(workspace_multibuffer=2))
     launch_wy_core_grid(
         chunk_gated_delta_rule_bwd_kernel_wy_kv_npu,
         task_num=task_num,
+        compile_kwargs=kv_compile_kwargs,
+        # dynamic CV staging overflows A5 UB even at BK=BV=128
         kernel_kwargs=dict(
             **ascend_disable_dynamiccv(),
             k=k,
@@ -706,6 +841,8 @@ def chunk_gated_delta_rule_bwd_wy_npu(
             DB_T_CONTIG=db_t_contig,
             G_EXP_PRECOMP=g_exp_precomp,
             MASK_DMA=mask_dma,
+            SPLIT_LOAD_MASK=True,
+            TRANSPOSE_DA=optimize_kv,
             **core_base,
         ),
     )
@@ -732,10 +869,13 @@ def chunk_gated_delta_rule_bwd_wy_npu(
             dA_out=dA_out,
             HV=HV,
             MASK_DMA=mask_time,
+            g=g_gate,
+            G_T_CONTIG=g_t_contig,
+            FUSE_GATE=fuse_da_gate,
             **base,
         ),
     )
-    if use_g:
+    if use_g and not fuse_da_gate:
         launch_wy_kernel(
             chunk_gated_delta_rule_bwd_kernel_wy_da_gate_npu,
             NT=NT,
@@ -752,8 +892,14 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     launch_wy_core_full_tail(
         chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu,
         task_num=task_num,
+        compile_kwargs={
+            **dict.fromkeys(ascend_disable_dynamiccv(), True),
+            'hfusion_enable_multiple_consumer_fusion': True,
+        } if fuse_finalize_dg else (
+            dict.fromkeys(ascend_disable_dynamiccv(), True) if pipeline_finalize_k else {}
+        ),
         kernel_kwargs=dict(
-            **ascend_disable_dynamiccv(),
+            **({} if pipeline_finalize_k or fuse_finalize_dg else ascend_disable_dynamiccv()),
             k=k,
             beta=beta_arg,
             dA_out=dA_out,
@@ -762,18 +908,28 @@ def chunk_gated_delta_rule_bwd_wy_npu(
             H=H,
             HV=HV,
             K=K,
-            BK=BK_FIN,
+            BK=BK_FIN_K,
             BETA_T_CONTIG=beta_t_contig,
             DB_T_CONTIG=db_t_contig,
-            MASK_DMA=mask_fin,
+            MASK_DMA=mask_fin_k,
             MASK_T=mask_time,
+            DIRECT_DA=pipeline_finalize_k,
+            dg=dg_arg,
+            FUSE_DG=fuse_finalize_dg,
+            DG_T_CONTIG=dg_t_contig,
             **core_base,
         ),
         feature_mask=need_dma_mask(
-            T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens, time_dma=False,
+            T, BT, K, BK_FIN_K, K, BK_FIN_K, is_varlen, cu_seqlens, time_dma=False,
         ),
     )
-    if use_g:
+    if use_g and not fuse_finalize_dg:
+        # narrower Gram slabs leave more room for overlapping Cube/Vector work on 950
+        optimize_a2 = is_ascend_950 and not mask_time and BT == 64 and K in (128, 256)
+        BK_A2 = min(BK_FIN, 64) if optimize_a2 else BK_FIN
+        a2_compile_kwargs = ascend_compile_kwargs()
+        if optimize_a2:
+            a2_compile_kwargs['hfusion_enable_multiple_consumer_fusion'] = True
         launch_wy_kernel_full_tail(
             chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu,
             NT=NT,
@@ -786,17 +942,17 @@ def chunk_gated_delta_rule_bwd_wy_npu(
                 H=H,
                 HV=HV,
                 K=K,
-                BK=BK_FIN,
+                BK=BK_A2,
                 BETA_T_CONTIG=beta_t_contig,
                 DG_T_CONTIG=dg_t_contig,
-                MASK_DMA=mask_fin,
+                MASK_DMA=need_dma_mask(T, BT, K, BK_A2, K, BK_A2, is_varlen, cu_seqlens),
                 MASK_T=mask_time,
                 **base,
             ),
             feature_mask=need_dma_mask(
-                T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens, time_dma=False,
+                T, BT, K, BK_A2, K, BK_A2, is_varlen, cu_seqlens, time_dma=False,
             ),
-            compile_kwargs=ascend_compile_kwargs(),
+            compile_kwargs=a2_compile_kwargs,
         )
     if H != HV:
         dk = dk.view(B, T, H, HV // H, K).sum(3)
@@ -808,7 +964,7 @@ def chunk_gated_delta_rule_bwd_wy_npu(
         db = db.transpose(1, 2).contiguous()
     if use_g and dg_t_contig:
         dg = dg.transpose(1, 2).contiguous()
-    return dk, dv, db, dg
+    return dk, dv, db.to(beta.dtype), dg.to(g.dtype) if use_g else None
 
 
 @register(chunk_gated_delta_rule_bwd_wy_dqkg, backend=TritonAscendBackend)
