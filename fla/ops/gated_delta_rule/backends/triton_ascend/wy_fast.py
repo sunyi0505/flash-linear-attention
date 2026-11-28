@@ -309,6 +309,7 @@ def recompute_w_u_fwd_kernel_npu(
         p_A = add_token_rows(
             A + (bos * HV + i_h) * BT, row_base, o_t[:, None], HV * BT, not MASK_DMA,
         ) + o_i[None, :]
+        b_A = mload(p_A, m_p_A, MASK_DMA)
         if USE_G:
             if G_T_CONTIG:
                 g_ptr = get_gate_base(g, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
@@ -324,8 +325,6 @@ def recompute_w_u_fwd_kernel_npu(
             p_u = add_token_rows(u_ptr, row_base, o_t[:, None], HV * V, not MASK_DMA) + o_v[None, :]
             b_v = mload(p_v, m_p_v, MASK_DMA)
             b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-            # Ascend tl.dot may clobber the left operand; reload A each V tile.
-            b_A = mload(p_A, m_p_A, MASK_DMA)
             b_u = tl.dot(b_A, b_vb, allow_tf32=False)
             mstore(p_u, b_u.to(p_u.dtype.element_ty), m_p_v, MASK_DMA)
         for i_k in range(tl.cdiv(K, BK)):
@@ -338,8 +337,6 @@ def recompute_w_u_fwd_kernel_npu(
             b_kb = b_k * b_b[:, None]
             if USE_G:
                 b_kb = b_kb * b_g[:, None]
-            # Ascend tl.dot may clobber the left operand; reload A each K tile.
-            b_A = mload(p_A, m_p_A, MASK_DMA)
             b_w = tl.dot(b_A, b_kb.to(b_k.dtype), allow_tf32=False)
             mstore(p_w, b_w.to(p_w.dtype.element_ty), m_p_k, MASK_DMA)
 
@@ -454,9 +451,6 @@ def prepare_wy_repr_bwd_kv_npu(
             else:
                 b_k = mload(p_k, m_p_k, MASK_DMA)
                 b_dw = mload(p_dw, m_p_k, MASK_DMA)
-            # First dot clobbers b_dw; keep a copy for the dk dot.
-            b_dw_c = b_dw + 0.0
-            b_A_c = b_A.to(b_dw.dtype) + 0.0
             if USE_G:
                 b_kbg = (b_k.to(tl.float32) * b_bg[:, None]).to(b_k.dtype)
             else:
@@ -467,7 +461,7 @@ def prepare_wy_repr_bwd_kv_npu(
             else:
                 b_dw_T = tl.trans(b_dw)
                 b_dAT += tl.dot(b_kbg, b_dw_T, allow_tf32=False)
-            b_dkbg = tl.dot(b_A_c, b_dw_c, allow_tf32=False).to(tl.float32)
+            b_dkbg = tl.dot(b_A.to(b_dw.dtype), b_dw, allow_tf32=False).to(tl.float32)
             b_k_f = b_k.to(tl.float32)
             if USE_G:
                 b_dk = b_dkbg * b_bg[:, None]
@@ -497,15 +491,13 @@ def prepare_wy_repr_bwd_kv_npu(
             else:
                 b_v = mload(p_v, m_p_v, MASK_DMA)
                 b_du = mload(p_du, m_p_v, MASK_DMA)
-            b_du_c = b_du + 0.0
-            b_A_c = b_A.to(b_du.dtype) + 0.0
             b_vb = (b_v.to(tl.float32) * b_b[:, None]).to(b_v.dtype)
             if TRANSPOSE_DA:
                 b_dAT += tl.trans(tl.dot(b_du, tl.trans(b_vb), allow_tf32=False))
             else:
                 b_du_T = tl.trans(b_du)
                 b_dAT += tl.dot(b_vb, b_du_T, allow_tf32=False)
-            b_dvb = tl.dot(b_A_c, b_du_c, allow_tf32=False).to(tl.float32)
+            b_dvb = tl.dot(b_A.to(b_du.dtype), b_du, allow_tf32=False).to(tl.float32)
             b_v_f = b_v.to(tl.float32)
             b_dv = b_dvb * b_b[:, None]
             b_db += tl.sum(b_dvb * b_v_f, 1)
@@ -714,7 +706,6 @@ def prepare_wy_repr_bwd_finalize_k_npu(
     BT: tl.constexpr, BK: tl.constexpr,
     IS_VARLEN: tl.constexpr, BETA_T_CONTIG: tl.constexpr, DB_T_CONTIG: tl.constexpr,
     MASK_DMA: tl.constexpr, MASK_T: tl.constexpr,
-    DIRECT_DA: tl.constexpr = False,
     dg=None, FUSE_DG: tl.constexpr = False, DG_T_CONTIG: tl.constexpr = False,
 ):
     T_seq = T
@@ -804,12 +795,7 @@ def prepare_wy_repr_bwd_finalize_k_npu(
                     dk + (bos * HV + i_h) * K, row_base, o_t[:, None], HV * K, True,
                 ) + o_k[None, :]
             b_kb = (b_k * b_b[:, None]).to(b_dA.dtype)
-            if DIRECT_DA:
-                # preserve the shared dot operand without introducing an arithmetic copy
-                b_dA_lhs = b_dA
-            else:
-                b_dA_lhs = (b_dA + 0.0).to(b_dA.dtype)
-            b_dkb = tl.dot(b_dA_lhs, b_k, allow_tf32=False)
+            b_dkb = tl.dot(b_dA, b_k, allow_tf32=False)
             # keep both Cube outputs in token-major order to avoid transposing the larger K slab
             b_dk = b_dkb * b_b[:, None] + tl.dot(tl.trans(b_dA), b_kb, allow_tf32=False)
             if MASK_T:
@@ -829,8 +815,7 @@ def prepare_wy_repr_bwd_finalize_k_npu(
             mstore(p_dk, b_dk.to(p_dk.dtype.element_ty), m_p_k, MASK_DMA)
             if FUSE_DG:
                 b_kf = b_k.to(tl.float32)
-                b_kc = b_kf + 0.0
-                b_A2 = tl.dot(b_kf, tl.trans(b_kc), b_A2, allow_tf32=False)
+                b_A2 = tl.dot(b_kf, tl.trans(b_kf), b_A2, allow_tf32=False)
 
         if MASK_T:
             b_db = tl.where(m_t, b_db, 0)
@@ -915,16 +900,14 @@ def prepare_wy_repr_bwd_finalize_a2_dg_npu(
         if MASK_T:
             p_k = k + (bos * H + i_h // (HV // H)) * K + o_safe[:, None] * (H * K) + o_k[None, :]
             b_k = tl.where(m_t[:, None] & m_k[None, :], tl.load(p_k, mask=m_k[None, :], other=0).to(tl.float32), 0)
-            b_k_c = b_k + 0.0
-            b_A2 = tl.dot(b_k, tl.trans(b_k_c), b_A2, allow_tf32=False)
+            b_A2 = tl.dot(b_k, tl.trans(b_k), b_A2, allow_tf32=False)
         else:
             m_p_k = m_t[:, None] & m_k[None, :]
             p_k = add_token_rows(
                 k + (bos * H + i_h // (HV // H)) * K, row_base, o_t[:, None], H * K, True,
             ) + o_k[None, :]
             b_k = mload(p_k, m_p_k, MASK_DMA).to(tl.float32)
-            b_k_c = b_k + 0.0
-            b_A2 = tl.dot(b_k, tl.trans(b_k_c), b_A2, allow_tf32=False)
+            b_A2 = tl.dot(b_k, tl.trans(b_k), b_A2, allow_tf32=False)
     if MASK_T:
         b_A2 = tl.where(m_t[:, None] & m_t[None, :], b_A2, 0)
     b_A2 *= b_b[:, None]
@@ -1213,7 +1196,6 @@ def prepare_wy_repr_bwd_npu(
             H=H, HV=HV, K=K, BK=BK_FIN_K, BETA_T_CONTIG=beta_t_contig, DB_T_CONTIG=db_t_contig,
             MASK_DMA=mask_fin_k,
             MASK_T=mask_time,
-            DIRECT_DA=pipeline_finalize_k,
             dg=dg_arg,
             FUSE_DG=fuse_finalize_dg,
             DG_T_CONTIG=dg_t_contig,
