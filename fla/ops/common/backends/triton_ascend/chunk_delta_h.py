@@ -812,7 +812,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                 m_i = (o_i >= 0) & (o_i < K)
                 m_p_w1 = m_rows[:, None] & m_i[None, :]
                 p_w1 = add_token_rows(w_base, row_base, rows[:, None], stride_w, True) + o_i[None, :]
-                b_w = mload(p_w1, m_p_w1, (MASK_DMA and phase == 1) or MASK_KV).to(tl.float32)
+                b_w = mload(p_w1, m_p_w1, (MASK_DMA and phase == 1) or MASK_KV)
                 if STATE_V_FIRST:
                     b_v = tl.dot(b_w, tl.trans(b_h1).to(b_w.dtype))
                 else:
@@ -822,7 +822,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                     m_k = (o_k >= 0) & (o_k < K)
                     m_p_w2 = m_rows[:, None] & m_k[None, :]
                     p_w2 = add_token_rows(w_base, row_base, rows[:, None], stride_w, True) + o_k[None, :]
-                    b_w = mload(p_w2, m_p_w2, (MASK_DMA and phase == 1) or MASK_KV).to(tl.float32)
+                    b_w = mload(p_w2, m_p_w2, (MASK_DMA and phase == 1) or MASK_KV)
                     if STATE_V_FIRST:
                         b_v = tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype), b_v)
                     else:
@@ -832,7 +832,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                     m_k = (o_k >= 0) & (o_k < K)
                     m_p_w3 = m_rows[:, None] & m_k[None, :]
                     p_w3 = add_token_rows(w_base, row_base, rows[:, None], stride_w, True) + o_k[None, :]
-                    b_w = mload(p_w3, m_p_w3, (MASK_DMA and phase == 1) or MASK_KV).to(tl.float32)
+                    b_w = mload(p_w3, m_p_w3, (MASK_DMA and phase == 1) or MASK_KV)
                     if STATE_V_FIRST:
                         b_v = tl.dot(b_w, tl.trans(b_h3).to(b_w.dtype), b_v)
                     else:
@@ -842,7 +842,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                     m_k = (o_k >= 0) & (o_k < K)
                     m_p_w4 = m_rows[:, None] & m_k[None, :]
                     p_w4 = add_token_rows(w_base, row_base, rows[:, None], stride_w, True) + o_k[None, :]
-                    b_w = mload(p_w4, m_p_w4, (MASK_DMA and phase == 1) or MASK_KV).to(tl.float32)
+                    b_w = mload(p_w4, m_p_w4, (MASK_DMA and phase == 1) or MASK_KV)
                     if STATE_V_FIRST:
                         b_v = tl.dot(b_w, tl.trans(b_h4).to(b_w.dtype), b_v)
                     else:
@@ -887,6 +887,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                         b_g_last = exp2(b_g_last)
                 if MASK_DMA and phase == 1:
                     b_v = tl.where(m_rows[:, None], b_v, 0)
+                b_v = b_v.to(k.dtype.element_ty)
                 if USE_GK:
                     o_gk = tl.arange(0, BK)
                     if USE_GK_PRECOMP:
@@ -914,7 +915,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                         b_h1 *= b_gk_last1[:, None]
                 m_p_k1 = m_i[:, None] & m_rows[None, :]
                 p_k1 = add_token_rows(k_base, row_base, rows[None, :], stride_k, True) + o_i[:, None]
-                b_k = mload(p_k1, m_p_k1, (MASK_DMA and phase == 1) or MASK_KV).to(tl.float32)
+                b_k = mload(p_k1, m_p_k1, (MASK_DMA and phase == 1) or MASK_KV)
                 if STATE_V_FIRST:
                     b_h1 += tl.trans(tl.dot(b_k, b_v))
                 else:
@@ -935,7 +936,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                     m_k = (o_k >= 0) & (o_k < K)
                     m_p_k2 = m_k[:, None] & m_rows[None, :]
                     p_k2 = add_token_rows(k_base, row_base, rows[None, :], stride_k, True) + o_k[:, None]
-                    b_k = mload(p_k2, m_p_k2, (MASK_DMA and phase == 1) or MASK_KV).to(tl.float32)
+                    b_k = mload(p_k2, m_p_k2, (MASK_DMA and phase == 1) or MASK_KV)
                     if STATE_V_FIRST:
                         b_h2 += tl.trans(tl.dot(b_k, b_v))
                     else:
@@ -956,7 +957,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                     m_k = (o_k >= 0) & (o_k < K)
                     m_p_k3 = m_k[:, None] & m_rows[None, :]
                     p_k3 = add_token_rows(k_base, row_base, rows[None, :], stride_k, True) + o_k[:, None]
-                    b_k = mload(p_k3, m_p_k3, (MASK_DMA and phase == 1) or MASK_KV).to(tl.float32)
+                    b_k = mload(p_k3, m_p_k3, (MASK_DMA and phase == 1) or MASK_KV)
                     if STATE_V_FIRST:
                         b_h3 += tl.trans(tl.dot(b_k, b_v))
                     else:
@@ -977,7 +978,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                     m_k = (o_k >= 0) & (o_k < K)
                     m_p_k4 = m_k[:, None] & m_rows[None, :]
                     p_k4 = add_token_rows(k_base, row_base, rows[None, :], stride_k, True) + o_k[:, None]
-                    b_k = mload(p_k4, m_p_k4, (MASK_DMA and phase == 1) or MASK_KV).to(tl.float32)
+                    b_k = mload(p_k4, m_p_k4, (MASK_DMA and phase == 1) or MASK_KV)
                     if STATE_V_FIRST:
                         b_h4 += tl.trans(tl.dot(b_k, b_v))
                     else:
@@ -1112,8 +1113,9 @@ def chunk_gated_delta_rule_h_fwd_kernel_single_slab(
     SAVE_NEW_VALUE: tl.constexpr,
     RAGGED: tl.constexpr,
     SKIP_UNUSED: tl.constexpr = False,
+    INLINE_G: tl.constexpr = False,
 ):
-    """Update K-first states for aligned dense sequences with one K slab and host-precomputed gates."""
+    """Update K-first states for aligned dense sequences with one K slab."""
     core_id = tl.program_id(0)
     DH_CS: tl.constexpr = HV * K * V
     stride_v: tl.constexpr = HV * V
@@ -1138,8 +1140,11 @@ def chunk_gated_delta_rule_h_fwd_kernel_single_slab(
         h_nh = h + (tl.cast(i_n, tl.int64) * NT * HV + i_h) * K * V
 
         if USE_G:
-            g_ratio_ptr = g_ratio + (tl.cast(i_n, tl.int64) * HV + i_h) * T
-            g_last_exp_ptr = g_last_exp + (tl.cast(i_n, tl.int64) * HV + i_h) * NT
+            if INLINE_G:
+                g_ratio_ptr = g_ratio + bos * HV + i_h
+            else:
+                g_ratio_ptr = g_ratio + (tl.cast(i_n, tl.int64) * HV + i_h) * T
+                g_last_exp_ptr = g_last_exp + (tl.cast(i_n, tl.int64) * HV + i_h) * NT
         if USE_GK:
             if RAGGED:
                 gk_base = gk + (bos * HV + i_h) * K
@@ -1169,9 +1174,15 @@ def chunk_gated_delta_rule_h_fwd_kernel_single_slab(
             b_v = tl.dot(b_w, b_h1.to(b_w.dtype))
 
             if USE_G:
-                p_g_ratio = g_ratio_ptr + row_base + rows
-                b_g_ratio = tl.load(p_g_ratio).to(tl.float32)
-                b_g_last = tl.load(g_last_exp_ptr + i_t).to(tl.float32)
+                if INLINE_G:
+                    gates = tl.load(g_ratio_ptr + (row_base + rows) * HV).to(tl.float32)
+                    last_gate = tl.load(g_ratio_ptr + (row_base + BT - 1) * HV).to(tl.float32)
+                    b_g_ratio = exp2(last_gate - gates)
+                    b_g_last = exp2(last_gate)
+                else:
+                    p_g_ratio = g_ratio_ptr + row_base + rows
+                    b_g_ratio = tl.load(p_g_ratio).to(tl.float32)
+                    b_g_last = tl.load(g_last_exp_ptr + i_t).to(tl.float32)
 
             b_v = _dense_chunk_load(v_base, row_base, rows[:, None], o_v[None, :], T,
                                     stride_v, BT, RAGGED).to(tl.float32) - b_v
@@ -1391,8 +1402,6 @@ def chunk_gated_delta_rule_fwd_h_npu(
         final_state = k.new_zeros(N, HV, K, V, dtype=torch.float32) if output_final_state else None
 
     v_new = torch.empty_like(u) if save_new_value else None
-    g, g_ratio, g_last_exp = _prepare_fwd_g_gates(g=g, B=B, T=T, HV=HV, BT=BT, cu_seqlens=cu_seqlens)
-    gk, gk_last_exp = _prepare_fwd_gk_last_exp(gk=gk, B=B, T=T, HV=HV, K=K, BT=BT, cu_seqlens=cu_seqlens)
     oneslab = (
         cu_seqlens is None
         and not state_v_first
@@ -1400,6 +1409,17 @@ def chunk_gated_delta_rule_fwd_h_npu(
         and K == BK
         and V % BV == 0
     )
+    inline_g = (
+        IS_ASCEND_950 and oneslab and B == 1 and T <= 1024 and not dense_tail and BT == 64
+        and K == V == 128 and k.dtype == torch.bfloat16 and g is not None and gk is None
+    )
+    if inline_g:
+        # inline gate exponentials share UB with the recurrent state and residual tiles
+        BV = min(BV, 64)
+        g_ratio, g_last_exp = g, None
+    else:
+        g, g_ratio, g_last_exp = _prepare_fwd_g_gates(g=g, B=B, T=T, HV=HV, BT=BT, cu_seqlens=cu_seqlens)
+    gk, gk_last_exp = _prepare_fwd_gk_last_exp(gk=gk, B=B, T=T, HV=HV, K=K, BT=BT, cu_seqlens=cu_seqlens)
     kwargs = dict(
         k=k,
         v=u,
@@ -1421,6 +1441,14 @@ def chunk_gated_delta_rule_fwd_h_npu(
         BV=BV,
     )
     if oneslab:
+        if (IS_ASCEND_950 and B == 1 and T >= 4096 and BT == 64 and K_orig == V_orig == BV == 128
+                and k.dtype == torch.bfloat16 and save_new_value and g_ratio is not None
+                and gk is None and gk_last_exp is None):
+            num_aicore = get_npu_properties()["num_aicore"]
+            if N * HV <= num_aicore // 2:
+                # Split V to fill idle cores during long recurrences with few heads.
+                BV = max(32, BV // triton.next_power_of_2(triton.cdiv(num_aicore, N * HV)))
+                kwargs["BV"] = BV
         compile_opts = dict(_FWD_H_COMPILE)
         if (IS_ASCEND_950 and not dense_tail and BT == 64 and K >= 128
                 and k.element_size() == 2 and save_new_value and g_ratio is not None):
@@ -1429,7 +1457,10 @@ def chunk_gated_delta_rule_fwd_h_npu(
         _launch_core_grid(
             kernel=chunk_gated_delta_rule_h_fwd_kernel_single_slab,
             task_num=N * HV * triton.cdiv(V, BV),
-            kernel_kwargs={**kwargs, "gk": gk, "RAGGED": dense_tail, "SKIP_UNUSED": IS_ASCEND_950 and not dense_tail},
+            kernel_kwargs={
+                **kwargs, "gk": gk, "RAGGED": dense_tail,
+                "SKIP_UNUSED": IS_ASCEND_950 and not dense_tail, "INLINE_G": inline_g,
+            },
             **compile_opts,
         )
     else:
@@ -2011,11 +2042,11 @@ def _prepare_dhu_gate_tensors(
     """Prepare contiguous backward gates, precomputing fp32 scales for aligned dense chunks."""
     if g is None:
         return None, None, None, None, False
-    if IS_ASCEND_950 and cu_seqlens is None and BT in (16, 32, 64) and T <= 1024 and T % BT == 0:
+    if IS_ASCEND_950 and cu_seqlens is None and BT in (16, 32, 64) and T % BT == 0:
         ratio = torch.empty((B, HV, T), device=g.device, dtype=torch.float32)
         g_exp = torch.empty_like(ratio)
         last_exp = torch.empty((B, HV, T // BT), device=g.device, dtype=torch.float32)
-        BH = min(32, triton.next_power_of_2(HV))
+        BH = min(16, HV & -HV) if T >= 32768 else min(32, triton.next_power_of_2(HV))
         _launch_core_grid(
             kernel=_prepare_fwd_g_gates_kernel,
             task_num=B * triton.cdiv(HV, BH) * (T // BT),

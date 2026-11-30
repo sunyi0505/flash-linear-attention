@@ -172,8 +172,8 @@ def _chunk_o_mask_dma_heuristic(args) -> bool:
 
 
 def _g_npu_arg(g: torch.Tensor | None, HV: int) -> tuple[torch.Tensor | None, bool]:
-    """Transpose g to [B, HV, T] when HV>1 for contiguous token-axis loads."""
-    if g is None or HV == 1:
+    """Use contiguous token loads when the sequence amortizes a gate transpose."""
+    if g is None or HV == 1 or (IS_ASCEND_950 and g.shape[0] == 1 and g.shape[1] <= 1024):
         return g, False
     return g.transpose(1, 2).contiguous(), True
 
@@ -341,8 +341,10 @@ def chunk_o_fwd_kernel_grouped(
     q, k, v, h, g, o, T, scale, task_num, num_core,
     H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
     BT: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
+    G_T_CONTIG: tl.constexpr = True,
 ):
-    tl.static_assert(BK == K and BV == V and HV == 3 * H)
+    tl.static_assert(BK == K and BV == V and HV % H == 0)
+    GROUP: tl.constexpr = HV // H
     NT = T // BT
     rows = tl.arange(0, BT)
     cols = tl.arange(0, BK)
@@ -357,9 +359,12 @@ def chunk_o_fwd_kernel_grouped(
         b_q = tl.load(q_base + cols[None, :])
         b_k = tl.load(k_base + cols[:, None])
         b_raw = tl.dot(b_q, b_k)
-        for group_head in tl.range(0, 3, loop_unroll_factor=1):
-            head = i_h * 3 + group_head
-            b_g = tl.load(g + (i_b * HV + head) * T + token)
+        for group_head in tl.range(0, GROUP, loop_unroll_factor=1):
+            head = i_h * GROUP + group_head
+            if G_T_CONTIG:
+                b_g = tl.load(g + (i_b * HV + head) * T + token)
+            else:
+                b_g = tl.load(g + (i_b * T + token) * HV + head)
             b_a = b_raw * exp2(b_g[:, None] - b_g[None, :])
             b_a = tl.where(rows[:, None] >= rows[None, :], b_a, 0).to(v.dtype.element_ty)
             p_h = h + ((i_b * NT + i_t) * HV + head) * K * V + cols[:, None] * V + values[None, :]
@@ -454,7 +459,7 @@ def chunk_fwd_o_npu(
         IS_ASCEND_950
         and q.dtype == torch.bfloat16
         and BT == 64
-        and (K == V == 256 or (K_orig == V_orig == K == V == 128 and HV == 3 * H))
+        and (K == V == 256 or (K_orig == V_orig == K == V == 128 and HV // H in (1, 2, 3, 4)))
         and cu_seqlens is None
         and T % BT == 0
         and HV * total_chunks >= num_core
@@ -465,9 +470,11 @@ def chunk_fwd_o_npu(
         # native 950 lowering fits the full state tile, avoiding repeated QK and narrow DMA transfers.
         BK, BV = K, V
     NV = triton.cdiv(V, BV)
-    if g is not None:
+    grouped = full_state_tile and K == 128 and g is not None and H * total_chunks >= num_core
+    g_t_contig = not (grouped and B == 1 and T <= 1024)
+    if g is not None and g_t_contig:
         g = g.transpose(1, 2).contiguous()
-    if full_state_tile and K == 128 and g is not None and H * total_chunks >= num_core:
+    if grouped:
         chunk_o_fwd_kernel_grouped[(num_core,)](
             q=q,
             k=k,
@@ -486,6 +493,7 @@ def chunk_fwd_o_npu(
             BT=BT,
             BK=BK,
             BV=BV,
+            G_T_CONTIG=g_t_contig,
             enable_ubuf_saving=True,
             unit_flag=True,
             **ascend_compile_kwargs(),
@@ -987,7 +995,7 @@ def chunk_dqkwg_bwd_kernel(
             p_dv = dv + row_base * (HV * V) + rows_bt[:, None] * (HV * V) + o_v[None, :]
             b_h = tl.load(p_h, mask=m_p_h, other=0)
             b_dv = tl.load(p_dv, mask=m_p_dv, other=0)
-            b_dw = tl.dot(b_dv.to(b_h.dtype), b_h.to(b_h.dtype), b_dw, allow_tf32=False)
+            b_dw = tl.dot(b_dv.to(v.dtype.element_ty), b_h.to(v.dtype.element_ty), b_dw, allow_tf32=False)
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = (o_k >= 0) & (o_k < K)
         m_p_dw = m_t_bt[:, None] & m_k[None, :]
@@ -1130,7 +1138,7 @@ def chunk_dqkwg_bwd_kernel(
                 p_dh = dh + o_v[:, None] + o_k[None, :] * V
             b_v = tl.load(p_v, mask=m_p_v, other=0)
             b_dh = tl.load(p_dh, mask=m_p_dh, other=0)
-            b_dk_c = tl.dot(b_v.to(tl.float32), b_dh.to(tl.float32), b_dk_c, allow_tf32=False)
+            b_dk_c = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk_c, allow_tf32=False)
 
         if USE_G:
             o_t = i_tc_c + tl.arange(0, BC)
@@ -1267,7 +1275,7 @@ def chunk_dqkwg_bwd_kernel_full(
             b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
         else:
             b_ds = b_ds * m_A.to(tl.float32) * scale
-        b_ds_keep = b_ds.to(q.dtype.element_ty)
+        b_ds_keep = b_ds.to(k.dtype.element_ty)
 
         for i_k in range(tl.cdiv(K, BK)):
             b_dq = tl.zeros([BT, BK], dtype=tl.float32)
@@ -1302,7 +1310,7 @@ def chunk_dqkwg_bwd_kernel_full(
                 if USE_DW:
                     p_dv = dv_ptr + row_base * stride_v + rows[:, None] * stride_v + o_v[None, :]
                     b_dv = mload(p_dv, m_p_v, MASK_DMA)
-                    b_dw = tl.dot(b_dv.to(b_h.dtype), b_h.to(b_h.dtype), b_dw, allow_tf32=False)
+                    b_dw = tl.dot(b_dv.to(b_v.dtype), b_h.to(b_v.dtype), b_dw, allow_tf32=False)
 
             if USE_DW:
                 o_k = i_k * BK + tl.arange(0, BK)
@@ -1540,7 +1548,7 @@ def chunk_dg_bwd_kernel(
             b_v = tl.load(p_v, mask=m_p_v, other=0)
             b_dh = tl.load(p_dh, mask=m_p_dh, other=0)
             b_dh = tl.where(m_p_dh, b_dh, 0)
-            b_dk_pre = tl.dot(b_v.to(tl.float32), b_dh.to(tl.float32), b_dk_pre, allow_tf32=False)
+            b_dk_pre = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk_pre, allow_tf32=False)
 
         o_t = i_tc_c + tl.arange(0, BC)
         m_t = (o_t >= 0) & (o_t < T)
@@ -1974,7 +1982,7 @@ def chunk_bwd_dqkwg_npu(
         dq = dq.view(B, T, H, HV // H, K).sum(3)
         dk = dk.view(B, T, H, HV // H, K).sum(3)
     if dg is not None:
-        dg = dg.sum(0)
+        dg = dg[0] if NK == 1 else dg.sum(0)
         if use_full:
             hdh_block = _get_hdh_block_size(K=K, V=V)
             num_vec = get_npu_properties()["num_vectorcore"]

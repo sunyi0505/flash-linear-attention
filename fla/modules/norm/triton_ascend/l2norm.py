@@ -82,6 +82,26 @@ def l2norm_fwd_kernel(x, y, rstd, eps, T, T_OFFSET, D: tl.constexpr, BD: tl.cons
     tl.store(rstd + rows, b_rstd.to(rstd.dtype.element_ty), mask=rows < T)
 
 
+@triton.jit
+def l2norm_bwd_vjp(b_y, b_rstd, b_dy, DTYPE: tl.constexpr, LOWP: tl.constexpr):
+    if LOWP:
+        # Each bf16 op rounds. Folding them into one fp32 expression misses the
+        # reference VJP by another ~0.2%.
+        b_n = (1 / b_rstd).to(DTYPE)
+        b_dy = b_dy.to(DTYPE)
+        b_q = (b_y * b_n.to(tl.float32)[:, None]).to(DTYPE)
+        b_dot = tl.sum(b_dy.to(tl.float32) * b_q.to(tl.float32), 1).to(DTYPE)
+        b_n3 = b_n * b_n * b_n
+        b_div = (b_dy.to(tl.float32) / b_n.to(tl.float32)[:, None]).to(DTYPE)
+        b_term = (
+            b_q.to(tl.float32) * b_dot.to(tl.float32)[:, None] / b_n3.to(tl.float32)[:, None]
+        ).to(DTYPE)
+        b_dx = (b_div.to(tl.float32) - b_term.to(tl.float32)).to(DTYPE).to(tl.float32)
+    else:
+        b_dx = b_dy * b_rstd[:, None] - tl.sum(b_dy * b_y, 1)[:, None] * b_y * b_rstd[:, None]
+    return b_dx
+
+
 @triton.jit(do_not_specialize=['T'])
 def l2norm_bwd_kernel(y, rstd, dy, dx, T, T_OFFSET, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr, LOWP: tl.constexpr):
     i_t = tl.program_id(0) + T_OFFSET
@@ -92,21 +112,7 @@ def l2norm_bwd_kernel(y, rstd, dy, dx, T, T_OFFSET, D: tl.constexpr, BD: tl.cons
     b_y = tl.load(y + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     b_rstd = tl.load(rstd + rows, mask=rows < T, other=0.0).to(tl.float32)
     b_dy = tl.load(dy + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-    if LOWP:
-        # Each bf16 op rounds. Folding them into one fp32 expression misses the
-        # reference VJP by another ~0.2%.
-        b_n = (1 / b_rstd).to(y.dtype.element_ty)
-        b_dy = b_dy.to(y.dtype.element_ty)
-        b_q = (b_y * b_n.to(tl.float32)[:, None]).to(y.dtype.element_ty)
-        b_dot = tl.sum(b_dy.to(tl.float32) * b_q.to(tl.float32), 1).to(y.dtype.element_ty)
-        b_n3 = b_n * b_n * b_n
-        b_div = (b_dy.to(tl.float32) / b_n.to(tl.float32)[:, None]).to(y.dtype.element_ty)
-        b_term = (
-            b_q.to(tl.float32) * b_dot.to(tl.float32)[:, None] / b_n3.to(tl.float32)[:, None]
-        ).to(y.dtype.element_ty)
-        b_dx = (b_div.to(tl.float32) - b_term.to(tl.float32)).to(y.dtype.element_ty).to(tl.float32)
-    else:
-        b_dx = b_dy * b_rstd[:, None] - tl.sum(b_dy * b_y, 1)[:, None] * b_y * b_rstd[:, None]
+    b_dx = l2norm_bwd_vjp(b_y, b_rstd, b_dy, y.dtype.element_ty, LOWP)
     tl.store(dx + rows[:, None] * D + cols[None, :], b_dx.to(dx.dtype.element_ty), mask=mask)
 
 

@@ -22,7 +22,7 @@ from fla.utils import input_guard
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size, get_npu_properties
 from fla.utils.hardware import IS_ASCEND_950
 
-# peak live fp32 tiles: b_A[BT,BT], b_k[BT,BK], tl.dot buffer; post-dot gate[BT,BT]
+# conservative fp32-sized estimate for the accumulator, operands, and gate tiles
 _CHUNK_SCALED_DOT_KKT_MEM_MULT = 4.0
 _SAFETY_MARGIN = 0.85
 _FALLBACK_BK = 16
@@ -31,7 +31,7 @@ _MAX_BK_FWD = 128
 
 def _get_fwd_bk(BT: int, K: int, dtype: torch.dtype) -> int:
     """UB-safe BK tile size for chunk_scaled_dot_kkt_fwd on NPU."""
-    # smaller tiles improve overlap for converted fp16/bf16 inputs; fp32 inputs favor larger tiles.
+    # smaller tiles improve overlap for fp16/bf16 inputs; fp32 inputs favor larger tiles.
     max_bk = 32 if IS_ASCEND_950 and BT == 64 and K == 256 and dtype != torch.float32 else _MAX_BK_FWD
     return compute_row_tile_block_size(
         row_dim=BT,
@@ -71,6 +71,7 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     USE_G: tl.constexpr,
     MASK_DMA: tl.constexpr,
     GROUP_SIZE: tl.constexpr = 1,
+    GATE_T_CONTIG: tl.constexpr = True,
 ):
     T = T.to(tl.int64)
     bt_stride = B.to(tl.int64) * T
@@ -101,16 +102,20 @@ def chunk_scaled_dot_kkt_fwd_kernel(
                 m_k = (o_k >= 0) & (o_k < K)
                 m_p_k = m_t[:, None] & m_k[None, :]
                 p_k = k + (bos * H + i_h // (HV // H)) * K + o_t[:, None] * (H * K) + o_k[None, :]
-                b_k = mload(p_k, m_p_k, MASK_DMA).to(tl.float32)
+                b_k = mload(p_k, m_p_k, MASK_DMA)
                 b_gram = tl.dot(b_k, tl.trans(b_k), b_gram, allow_tf32=False)
 
             # Only the raw Gram is shared; each value head retains its own gates.
             for group_head in range(GROUP_SIZE):
                 i_hv = i_h + group_head
-                p_b = beta + i_hv * bt_stride + bos + o_t
+                if GATE_T_CONTIG:
+                    gate_offsets = i_hv * bt_stride + bos + o_t
+                else:
+                    gate_offsets = (bos + o_t) * HV + i_hv
+                p_b = beta + gate_offsets
                 b_b = mload(p_b, m_t, MASK_DMA).to(tl.float32)
                 if USE_G:
-                    p_g = g + i_hv * bt_stride + bos + o_t
+                    p_g = g + gate_offsets
                     b_g = mload(p_g, m_t, MASK_DMA).to(tl.float32)
                     # Mask before exp2 to avoid overflowing the unused triangle.
                     b_g_diff = tl.where(m_A, b_g[:, None] - b_g[None, :], 0)
@@ -182,7 +187,9 @@ def chunk_scaled_dot_kkt_fwd_npu(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    A = torch.zeros(B, T, HV, BT, device=k.device, dtype=output_dtype)
+    # aligned dense chunks write the entire matrix, including the unused triangle.
+    allocate = torch.empty if cu_seqlens is None and BT > 1 and T % BT == 0 else torch.zeros
+    A = allocate(B, T, HV, BT, device=k.device, dtype=output_dtype)
     BK = _get_fwd_bk(BT=BT, K=K, dtype=k.dtype)
     group_size = 1
     if (
@@ -193,8 +200,11 @@ def chunk_scaled_dot_kkt_fwd_npu(
         group_size = min(HV // H, 4)
 
     num_core = get_npu_properties()['num_aicore']
-    g_arg = torch.permute(g, (2, 0, 1)).contiguous() if g is not None else g
-    beta_arg = torch.permute(beta, (2, 0, 1)).contiguous()
+    gate_t_contig = not (IS_ASCEND_950 and B == 1 and T <= 1024 and cu_seqlens is None)
+    g_arg, beta_arg = g, beta
+    if gate_t_contig:
+        g_arg = torch.permute(g, (2, 0, 1)).contiguous() if g is not None else g
+        beta_arg = torch.permute(beta, (2, 0, 1)).contiguous()
     chunk_scaled_dot_kkt_fwd_kernel[(num_core,)](
         k=k,
         g=g_arg,
@@ -212,6 +222,7 @@ def chunk_scaled_dot_kkt_fwd_npu(
         BT=BT,
         BK=BK,
         GROUP_SIZE=group_size,
+        GATE_T_CONTIG=gate_t_contig,
         MASK_DMA=need_dma_mask(T, BT, K, BK, K, BK, cu_seqlens is not None, cu_seqlens),
     )
     return A

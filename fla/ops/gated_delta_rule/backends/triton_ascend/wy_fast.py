@@ -410,15 +410,15 @@ def prepare_wy_repr_bwd_kv_npu(
             A + (bos * HV + i_h) * BT, row_base, o_load[:, None], HV * BT, not MASK_DMA,
         ) + o_i[None, :]
 
-        b_b = tl.load(p_b).to(tl.float32)
+        b_b = tl.load(p_b)
         b_db = tl.zeros([BT], dtype=tl.float32)
         b_dAT = tl.zeros([BT, BT], dtype=tl.float32)
         if MASK_DMA:
             b_b = tl.where(m_t, b_b, 0)
-            b_AT = tl.where(m_t[:, None] & m_t[None, :], tl.load(p_A).to(tl.float32), 0)
+            b_AT = tl.where(m_t[:, None] & m_t[None, :], tl.load(p_A), 0)
             b_A = tl.trans(b_AT)
         else:
-            b_A = tl.trans(tl.load(p_A)).to(tl.float32)
+            b_A = tl.trans(tl.load(p_A))
 
         if USE_G:
             if G_T_CONTIG:
@@ -452,24 +452,23 @@ def prepare_wy_repr_bwd_kv_npu(
                 b_k = mload(p_k, m_p_k, MASK_DMA)
                 b_dw = mload(p_dw, m_p_k, MASK_DMA)
             if USE_G:
-                b_kbg = (b_k.to(tl.float32) * b_bg[:, None]).to(b_k.dtype)
+                b_kbg = b_k * b_bg[:, None]
             else:
-                b_kbg = (b_k.to(tl.float32) * b_b[:, None]).to(b_k.dtype)
+                b_kbg = b_k * b_b[:, None]
             if TRANSPOSE_DA:
                 # independent Cube accumulators avoid dA feedback across the interleaved gradient dots
-                b_dAT += tl.trans(tl.dot(b_dw, tl.trans(b_kbg), allow_tf32=False))
+                b_dAT += tl.trans(tl.dot(b_dw, tl.trans(b_kbg).to(b_dw.dtype), allow_tf32=False))
             else:
                 b_dw_T = tl.trans(b_dw)
-                b_dAT += tl.dot(b_kbg, b_dw_T, allow_tf32=False)
-            b_dkbg = tl.dot(b_A.to(b_dw.dtype), b_dw, allow_tf32=False).to(tl.float32)
-            b_k_f = b_k.to(tl.float32)
+                b_dAT += tl.dot(b_kbg.to(b_dw.dtype), b_dw_T, allow_tf32=False)
+            b_dkbg = tl.dot(b_A, b_dw, allow_tf32=False)
             if USE_G:
                 b_dk = b_dkbg * b_bg[:, None]
-                b_db += b_g_exp * tl.sum(b_dkbg * b_k_f, 1)
-                b_dg += tl.sum(b_dkbg * b_kbg.to(tl.float32), 1)
+                b_db += tl.sum(b_dkbg * b_k * b_g_exp[:, None], 1)
+                b_dg += tl.sum(b_dkbg * b_kbg, 1)
             else:
                 b_dk = b_dkbg * b_b[:, None]
-                b_db += tl.sum(b_dkbg * b_k_f, 1)
+                b_db += tl.sum(b_dkbg * b_k, 1)
             mstore(p_dk, b_dk.to(p_dk.dtype.element_ty), m_p_k, MASK_DMA)
 
         v_ptr = v + (bos * HV + i_h) * V
@@ -491,16 +490,15 @@ def prepare_wy_repr_bwd_kv_npu(
             else:
                 b_v = mload(p_v, m_p_v, MASK_DMA)
                 b_du = mload(p_du, m_p_v, MASK_DMA)
-            b_vb = (b_v.to(tl.float32) * b_b[:, None]).to(b_v.dtype)
+            b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
             if TRANSPOSE_DA:
                 b_dAT += tl.trans(tl.dot(b_du, tl.trans(b_vb), allow_tf32=False))
             else:
                 b_du_T = tl.trans(b_du)
                 b_dAT += tl.dot(b_vb, b_du_T, allow_tf32=False)
-            b_dvb = tl.dot(b_A.to(b_du.dtype), b_du, allow_tf32=False).to(tl.float32)
-            b_v_f = b_v.to(tl.float32)
+            b_dvb = tl.dot(b_A, b_du, allow_tf32=False)
             b_dv = b_dvb * b_b[:, None]
-            b_db += tl.sum(b_dvb * b_v_f, 1)
+            b_db += tl.sum(b_dvb * b_v, 1)
             mstore(p_dv, b_dv.to(p_dv.dtype.element_ty), m_p_v, MASK_DMA)
 
         p_dA = add_token_rows(
@@ -564,7 +562,7 @@ def prepare_wy_repr_bwd_da_mask_dot1_npu(
         b_dAT = b_dAT * scale[:, None]
     m_T = (o_i[None, :] > o_i[:, None]) & (m_t[:, None] & m_t[None, :])
     b_dAT = tl.where(m_T, b_dAT, 0)
-    b_outT = tl.dot(b_AT, b_dAT, allow_tf32=False)
+    b_outT = tl.dot(b_AT.to(A.dtype.element_ty), b_dAT.to(A.dtype.element_ty), allow_tf32=False)
     if MASK_DMA:
         tl.store(p_out, b_outT.to(p_out.dtype.element_ty), mask=m_t[:, None])
     else:
@@ -616,7 +614,7 @@ def prepare_wy_repr_bwd_da_dot2_npu(
     if MASK_DMA:
         b_AT = b_AT * scale[:, None]
         b_dAT = b_dAT * scale[:, None]
-    b_outT = tl.dot(b_dAT, b_AT, allow_tf32=False)
+    b_outT = tl.dot(b_dAT.to(A.dtype.element_ty), b_AT.to(A.dtype.element_ty), allow_tf32=False)
     m_T = (o_i[None, :] > o_i[:, None]) & (m_t[:, None] & m_t[None, :])
     b_outT = tl.where(m_T, -b_outT, 0)
     if FUSE_GATE:
@@ -749,7 +747,7 @@ def prepare_wy_repr_bwd_finalize_k_npu(
             else:
                 p_db = db + (bos * HV + i_h) + o_safe * HV
             p_dA = dA_out + (bos * HV + i_h) * BT + o_i[:, None] + o_safe[None, :] * (HV * BT)
-            b_b = tl.where(m_t, tl.load(p_b).to(tl.float32), 0)
+            b_b = tl.where(m_t, tl.load(p_b), 0)
             b_db = tl.where(m_t, tl.load(p_db).to(tl.float32), 0)
             b_dA = tl.where(m_t[None, :], tl.load(p_dA).to(tl.float32), 0)
         else:
@@ -765,14 +763,12 @@ def prepare_wy_repr_bwd_finalize_k_npu(
             p_dA = add_token_rows(
                 dA_out + (bos * HV + i_h) * BT, row_base, o_t[None, :], HV * BT, True,
             ) + o_i[:, None]
-            b_b = mload(p_b, m_t, MASK_DMA).to(tl.float32)
+            b_b = mload(p_b, m_t, MASK_DMA)
             b_db = mload(p_db, m_t, MASK_DMA).to(tl.float32)
             b_dA = mload(p_dA, m_t[None, :], MASK_DMA).to(tl.float32)
 
         if FUSE_DG:
             tl.static_assert(not MASK_T and not MASK_DMA)
-            # dg consumes the FP32 derivative before dk/db convert their dot operands
-            b_dA_float = b_dA
             b_A2 = tl.zeros((BT, BT), tl.float32)
         # match CUDA dot operands while retaining FP32 accumulation and epilogue arithmetic
         b_dA = b_dA.to(k.dtype.element_ty)
@@ -814,14 +810,13 @@ def prepare_wy_repr_bwd_finalize_k_npu(
             b_db += tl.sum(b_dkb * b_k, 1)
             mstore(p_dk, b_dk.to(p_dk.dtype.element_ty), m_p_k, MASK_DMA)
             if FUSE_DG:
-                b_kf = b_k.to(tl.float32)
-                b_A2 = tl.dot(b_kf, tl.trans(b_kf), b_A2, allow_tf32=False)
+                b_A2 = tl.dot(b_k, tl.trans(b_k), b_A2, allow_tf32=False)
 
         if MASK_T:
             b_db = tl.where(m_t, b_db, 0)
         mstore(p_db, b_db.to(p_db.dtype.element_ty), m_t, MASK_DMA)
         if FUSE_DG:
-            b_prod = b_dA_float * (b_A2 * b_b[:, None])
+            b_prod = b_dA * (b_A2 * b_b[:, None])
             if DG_T_CONTIG:
                 dg_ptr = get_gate_base(dg, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
                 p_dg = _t_row_ptr(dg_ptr, row_base, o_t, True, HV, True)
@@ -899,14 +894,14 @@ def prepare_wy_repr_bwd_finalize_a2_dg_npu(
         m_k = (o_k >= 0) & (o_k < K)
         if MASK_T:
             p_k = k + (bos * H + i_h // (HV // H)) * K + o_safe[:, None] * (H * K) + o_k[None, :]
-            b_k = tl.where(m_t[:, None] & m_k[None, :], tl.load(p_k, mask=m_k[None, :], other=0).to(tl.float32), 0)
+            b_k = tl.where(m_t[:, None] & m_k[None, :], tl.load(p_k, mask=m_k[None, :], other=0), 0)
             b_A2 = tl.dot(b_k, tl.trans(b_k), b_A2, allow_tf32=False)
         else:
             m_p_k = m_t[:, None] & m_k[None, :]
             p_k = add_token_rows(
                 k + (bos * H + i_h // (HV // H)) * K, row_base, o_t[:, None], H * K, True,
             ) + o_k[None, :]
-            b_k = mload(p_k, m_p_k, MASK_DMA).to(tl.float32)
+            b_k = mload(p_k, m_p_k, MASK_DMA)
             b_A2 = tl.dot(b_k, tl.trans(b_k), b_A2, allow_tf32=False)
     if MASK_T:
         b_A2 = tl.where(m_t[:, None] & m_t[None, :], b_A2, 0)
@@ -915,7 +910,7 @@ def prepare_wy_repr_bwd_finalize_a2_dg_npu(
         b_dA = tl.where(m_t[None, :], tl.load(p_dA).to(tl.float32), 0)
     else:
         b_dA = mload(p_dA, m_t[None, :], MASK_DMA).to(tl.float32)
-    b_prod = b_dA * b_A2
+    b_prod = b_dA.to(k.dtype.element_ty) * b_A2
     if MASK_T:
         # Both row and column sums run over the padded token axis.
         b_prod = tl.where(m_t[:, None] & m_t[None, :], b_prod, 0)
@@ -926,6 +921,49 @@ def prepare_wy_repr_bwd_finalize_a2_dg_npu(
     if MASK_T:
         b_dg = tl.where(m_t, b_dg, 0)
     mstore(p_dg, b_dg.to(p_dg.dtype.element_ty), m_t, MASK_DMA)
+
+
+_wy_kv_core = prepare_wy_repr_bwd_kv_npu.fn
+_wy_finalize_core = prepare_wy_repr_bwd_finalize_k_npu.fn
+
+
+@triton.jit(do_not_specialize=['T', 'task_num', 'num_core'])
+def prepare_wy_repr_bwd_fused_kernel(
+    k, v, beta, g, g_exp, A, dw, du, dk, dv, db, dg, dA_scr, dA_out,
+    T, task_num, num_core, H: tl.constexpr,
+):
+    # each core owns the same chunk/head tasks through all three stages.
+    _wy_kv_core(
+        k, v, beta, g_exp, A, dw, du, dA_scr, dk, dv, db, dg,
+        None, None, T, 1, task_num, num_core,
+        H=H, HV=H, K=128, V=128, BT=64, BK=128, BV=128,
+        USE_G=True, IS_VARLEN=False, G_T_CONTIG=True, BETA_T_CONTIG=True,
+        DG_T_CONTIG=True, DB_T_CONTIG=True, G_EXP_PRECOMP=True, MASK_DMA=False,
+        SPLIT_LOAD_MASK=True, TRANSPOSE_DA=False,
+    )
+    rows = tl.arange(0, 64)
+    upper = rows[None, :] > rows[:, None]
+    for task in tl.range(tl.program_id(0), task_num, num_core):
+        chunk = (task // H).to(tl.int64)
+        head = (task % H).to(tl.int64)
+        tokens = chunk * 64 + rows
+        offsets = (tokens[:, None] * H + head) * 64 + rows[None, :]
+        at = tl.load(A + offsets).to(tl.float32)
+        dat = tl.where(upper, tl.load(dA_scr + offsets).to(tl.float32), 0)
+        at = at.to(A.dtype.element_ty)
+        mid = tl.dot(at, dat.to(A.dtype.element_ty), allow_tf32=False)
+        result = tl.dot(mid.to(A.dtype.element_ty), at, allow_tf32=False)
+        result = tl.where(upper, -result, 0)
+        gates = tl.load(g + head * T + tokens).to(tl.float32)
+        result *= exp2(gates[None, :] - gates[:, None])
+        result = tl.where(result == result, result, 0)
+        tl.store(dA_out + offsets, result)
+    _wy_finalize_core(
+        k, beta, dA_out, dk, db, None, None, T, 1, task_num, num_core,
+        H=H, HV=H, K=128, BT=64, BK=64, IS_VARLEN=False,
+        BETA_T_CONTIG=True, DB_T_CONTIG=True, MASK_DMA=False, MASK_T=False,
+        dg=dg, FUSE_DG=True, DG_T_CONTIG=True,
+    )
 
 
 def recompute_w_u_fwd_verifier(
@@ -988,8 +1026,12 @@ def recompute_w_u_fwd_npu(
 
     u = torch.empty_like(v)
     w = k.new_empty(B, T, HV, K)
-    beta, beta_t_contig = prepare_beta_input(beta, HV)
-    g, g_t_contig = prepare_gate_input(g, HV)
+    if IS_ASCEND_950 and B == 1 and T <= 1024 and cu_seqlens is None:
+        # short sequences do not amortize separate gate and beta transposes.
+        beta_t_contig, g_t_contig = False, False
+    else:
+        beta, beta_t_contig = prepare_beta_input(beta, HV)
+        g, g_t_contig = prepare_gate_input(g, HV)
 
     launch_wy_core_grid(
         recompute_w_u_fwd_kernel_npu,
@@ -1095,23 +1137,41 @@ def prepare_wy_repr_bwd_npu(
 
     dk = k.new_empty(B, T, HV, K)
     dv = torch.empty_like(v)
-    db, db_t_contig = allocate_time_buffer(B, T, HV, dtype=beta.dtype, device=k.device)
+    # stage boundaries must not round the running scalar gradients before their final contributions
+    db, db_t_contig = allocate_time_buffer(B, T, HV, dtype=torch.float32, device=k.device)
     beta_arg, beta_t_contig = prepare_beta_input(beta, HV)
     dg, dg_t_contig = None, False
     g_gate, g_t_contig = None, False
     g_k_arg = k
     g_exp_precomp = False
     if use_g:
-        dg, dg_t_contig = allocate_time_buffer(B, T, HV, dtype=g.dtype, device=k.device)
+        dg, dg_t_contig = allocate_time_buffer(B, T, HV, dtype=torch.float32, device=k.device)
         g_gate, g_t_contig = prepare_gate_input(g, HV)
         g_k_arg = g_gate
         if not is_varlen:
-            g_k_arg = torch.exp2(g_gate.float()).to(g_gate.dtype)
+            g_k_arg = torch.exp2(g_gate.float())
             g_exp_precomp = True
     dg_arg = dg if use_g else beta
     dA_scr = torch.empty_like(A, dtype=torch.float32)
-    dA_mid = torch.empty_like(A, dtype=torch.float32)
     dA_out = torch.empty_like(A, dtype=torch.float32)
+    # graph replay amortizes launches and favors the independently pipelined stages.
+    if (
+        IS_ASCEND_950 and B == 1 and 512 <= T <= 1024 and not is_varlen and not mask_time
+        and BT == 64 and K_orig == V_orig == K == V == 128 and H == HV and HV > 1
+        and k.dtype == v.dtype == dw.dtype == du.dtype == torch.bfloat16
+        and use_g and g.dtype == torch.float32 and fuse_finalize_dg
+        and not torch.npu.is_current_stream_capturing()
+    ):
+        num_core = get_npu_properties()['num_aicore']
+        prepare_wy_repr_bwd_fused_kernel[(num_core,)](
+            k, v, beta_arg, g_gate, g_k_arg, A, dw, du, dk, dv, db, dg, dA_scr, dA_out,
+            T, task_num, num_core, H=H,
+            enable_dynamic_cv_pipeline=False,
+            hfusion_enable_multiple_consumer_fusion=True,
+            **ascend_compile_kwargs(),
+        )
+        return dk, dv, db.transpose(1, 2).contiguous().to(beta.dtype), dg.transpose(1, 2).contiguous().to(g.dtype)
+    dA_mid = torch.empty_like(A, dtype=torch.float32)
 
     mask_dma = need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens)
     mask_fin = need_dma_mask(T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens)
@@ -1130,13 +1190,23 @@ def prepare_wy_repr_bwd_npu(
         IS_ASCEND_950 and not mask_dma and BT == 64 and K == V == 256
         and k.dtype in (torch.bfloat16, torch.float16) and v.dtype == k.dtype
     )
+    kv_compile_kwargs = {'hfusion_enable_multiple_consumer_fusion': True} if optimize_kv else {}
+    if (
+        IS_ASCEND_950 and not is_varlen and not mask_dma and BT == 64 and K == V == BK == BV and K in (128, 256)
+        and k.dtype in (torch.bfloat16, torch.float16) and v.dtype == k.dtype
+        and (K == 128 or k.dtype == torch.bfloat16)
+    ):
+        # two workspace slots overlap Cube output transfers without dynamic CV's extra live slabs
+        # cap 256-wide slabs to leave UB room for both slots
+        BK = BV = 128
+        kv_compile_kwargs.update(ascend_compile_kwargs(workspace_multibuffer=2))
     launch_wy_core_grid(
         prepare_wy_repr_bwd_kv_npu,
         task_num=task_num,
-        # Dynamic CV staging overflows A5 UB at BK=BV=256.
+        # dynamic CV staging overflows A5 UB even at BK=BV=128
         disable_dynamic_cv_pipeline=True,
         # fuse shared slab consumers to reduce Vector temporaries and Cube output backpressure
-        compile_kwargs={'hfusion_enable_multiple_consumer_fusion': True} if optimize_kv else None,
+        compile_kwargs=kv_compile_kwargs,
         kernel_kwargs=dict(
             k=k, v=v, beta=beta_arg, g=g_k_arg, A=A, dw=dw, du=du, dA=dA_scr,
             dk=dk, dv=dv, db=db, dg=dg_arg,
@@ -1206,7 +1276,7 @@ def prepare_wy_repr_bwd_npu(
         ),
     )
     if use_g and not fuse_finalize_dg:
-        # narrower FP32 Gram slabs leave more room for overlapping Cube/Vector work on 950
+        # narrower Gram slabs leave more room for overlapping Cube/Vector work on 950
         optimize_a2 = IS_ASCEND_950 and not mask_time and BT == 64 and K in (128, 256)
         BK_A2 = min(BK_FIN, 64) if optimize_a2 else BK_FIN
         a2_compile_kwargs = ascend_compile_kwargs()
@@ -1239,4 +1309,4 @@ def prepare_wy_repr_bwd_npu(
         db = db.transpose(1, 2).contiguous()
     if use_g and dg_t_contig:
         dg = dg.transpose(1, 2).contiguous()
-    return dk, dv, db, dg
+    return dk, dv, db.to(beta.dtype), dg.to(g.dtype) if use_g else None

@@ -24,6 +24,7 @@ _NUM_WARPS = 4
 
 
 def _launch_solve_tril_kernel(kernel, *, NT: int, bh_total: int, kernel_kwargs: dict, sub_chunks: int = 1) -> None:
+    num_warps = _NUM_WARPS
     if kernel is merge_16x16_to_64x64_inverse_kernel_npu and IS_ASCEND_950:
         A, Ai = kernel_kwargs['A'], kernel_kwargs['Ai']
         use_persistent = A.shape == (1, 131072, 24, 64) or (
@@ -32,13 +33,24 @@ def _launch_solve_tril_kernel(kernel, *, NT: int, bh_total: int, kernel_kwargs: 
         if (use_persistent and A.dtype == torch.float32
                 and Ai.dtype == torch.bfloat16 and kernel_kwargs['cu_seqlens'] is None):
             num_core = get_multiprocessor_count(A.device.index, use_aicore=True)
-            merge_16x16_to_64x64_inverse_kernel_persistent_npu[(num_core,)](**kernel_kwargs, TASKS=NT * bh_total)
+            merge_16x16_to_64x64_inverse_kernel_persistent_npu[(num_core,)](
+                **kernel_kwargs,
+                TASKS=NT * bh_total,
+                enable_dynamic_cv_pipeline=False,
+                set_workspace_multibuffer=2,
+            )
             return
     if kernel is solve_tril_16x16_kernel_npu and IS_ASCEND_950:
         # Batch independent inverses to amortize SIMT block scheduling and row reductions.
         kernel = solve_tril_16x16_kernel_simt_npu
         H = kernel_kwargs['H']
         block_h = 32 if H == 24 and kernel_kwargs['BT'] == 64 else 16
+        if kernel_kwargs['BT'] == 64 and kernel_kwargs['cu_seqlens'] is None and kernel_kwargs['T'] % 64 == 0:
+            if H >= 24:
+                # spread the wider head group across more SIMT threads.
+                block_h, num_warps = 32, 8
+            else:
+                block_h = min(16, triton.next_power_of_2(H))
         bh_total = (bh_total // H) * triton.cdiv(H, block_h)
         kernel_kwargs = {**kernel_kwargs, 'BLOCK_H': block_h, 'compile_mode': 'simt_only'}
     max_grid = ASCEND_MAX_GRID_DIM // sub_chunks
@@ -57,7 +69,7 @@ def _launch_solve_tril_kernel(kernel, *, NT: int, bh_total: int, kernel_kwargs: 
             bh_len = min(max_bh, bh_total - bh_off)
             kernel_kwargs['BH_OFFSET'] = bh_off
             grid = (nt_len, bh_len, sub_chunks) if sub_chunks > 1 else (nt_len, bh_len)
-            kernel[grid](num_warps=_NUM_WARPS, **kernel_kwargs)
+            kernel[grid](num_warps=num_warps, **kernel_kwargs)
 
 
 @triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'BH_OFFSET'])
