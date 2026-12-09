@@ -10,12 +10,21 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 
 PLATFORMS = {"h100", "ascend-a2", "ascend-a5"}
+
+# Ascend 950 runners are the A5 agent pool. Ignore the agent-selected suite and
+# always run the non-CP pytest scope from .github/workflows/ascend-a5-ci.yml.
+ASCEND_A5_CI_SUITE = "ascend-a5-ci"
+ASCEND_A5_CI_DISPATCH = "on"
+ASCEND_A5_CI_WORKFLOW = Path(".github/workflows/ascend-a5-ci.yml")
+_PYTEST_OPTIONS_WITH_VALUE = {"-n", "--dist", "-k", "-m", "--tb", "-p", "--maxfail"}
 
 
 class AgentCIError(ValueError):
@@ -82,6 +91,89 @@ def validate_dispatch(catalog: dict, suite_name: str, dispatch: str) -> list[str
     return [dispatch]
 
 
+def fixed_ascend_a5_ci(platform: str) -> bool:
+    return platform == "ascend-a5"
+
+
+def _workflow_step_script(workflow: Path, step_name: str) -> str:
+    if not workflow.is_file():
+        raise AgentCIError(f"Missing Ascend A5 CI workflow: {workflow}")
+    in_step = False
+    run_indent: int | None = None
+    run_lines: list[str] = []
+    for line in workflow.read_text().splitlines():
+        if not in_step:
+            if re.match(rf"^\s*- name:\s+{re.escape(step_name)}\s*$", line):
+                in_step = True
+            continue
+        if re.match(r"^\s*- name:\s+", line):
+            break
+        match = re.match(r"^(\s+)run:\s+\|\s*$", line)
+        if match and run_indent is None:
+            run_indent = len(match.group(1))
+            continue
+        if run_indent is None:
+            continue
+        if line.strip() and len(line) - len(line.lstrip(" ")) <= run_indent:
+            break
+        run_lines.append(line)
+    if not run_lines:
+        raise AgentCIError(f"Could not find {step_name!r} in {workflow}")
+    return "\n".join(run_lines).replace("\\\n", " ")
+
+
+def _pytest_positionals(command: str) -> list[str]:
+    tokens = shlex.split(command)
+    if not tokens or tokens[0] != "pytest":
+        return []
+    positionals = []
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _PYTEST_OPTIONS_WITH_VALUE:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        positionals.append(token)
+        index += 1
+    return positionals
+
+
+def load_ascend_a5_ci_targets(workflow: Path) -> list[str]:
+    """Return the test paths from the non-CP pytest step in ascend-a5-ci.yml."""
+    script = _workflow_step_script(workflow, "Run non-CP tests")
+    targets: list[str] = []
+    for line in script.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("pytest ") or stripped == "pytest":
+            targets.extend(_pytest_positionals(stripped))
+    if not targets:
+        raise AgentCIError(f"No pytest targets found in {workflow}")
+    if any(not target.startswith("tests/") for target in targets):
+        raise AgentCIError(f"Ascend A5 CI targets must stay under tests/: {targets}")
+    return targets
+
+
+def validate_fixed_targets(targets: tuple[str, ...] | list[str], repo: Path) -> list[str]:
+    resolved = []
+    for target in targets:
+        path = PurePosixPath(target)
+        if path.is_absolute() or ".." in path.parts or not target.startswith("tests/"):
+            raise AgentCIError(f"Invalid fixed test target: {target}")
+        repo_path = repo / target
+        if path.suffix == ".py":
+            if not repo_path.is_file():
+                raise AgentCIError(f"Fixed test target does not exist: {target}")
+        elif not repo_path.is_dir():
+            raise AgentCIError(f"Invalid fixed test target: {target}")
+        resolved.append(target)
+    if not resolved:
+        raise AgentCIError("Ascend A5 CI workflow has no test targets")
+    return resolved
+
+
 def read_junit(path: Path) -> dict:
     root = ET.parse(path).getroot()
     suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
@@ -98,13 +190,24 @@ def require_evidence(result: dict) -> None:
         raise AgentCIError("All tests were skipped; this is not passing evidence")
 
 
-def run_targets(catalog: dict, repo: Path, platform: str, suite: str, targets: list[str], dispatch: str, results: Path) -> dict:
+def run_targets(
+    catalog: dict,
+    repo: Path,
+    platform: str,
+    suite: str,
+    targets: list[str],
+    dispatch: str,
+    results: Path,
+    modes: list[str] | None = None,
+) -> dict:
     records = []
     failures = []
     pytest_args = []
     if platform in {"ascend-a2", "ascend-a5"} and suite != "cp":
         pytest_args = ["-n", "8", "--dist", "load"]
-    for mode in validate_dispatch(catalog, suite, dispatch):
+    if modes is None:
+        modes = validate_dispatch(catalog, suite, dispatch)
+    for mode in modes:
         for index, target in enumerate(targets):
             junit = results / f"{mode}-{index}.xml"
             env = os.environ.copy()
@@ -149,16 +252,30 @@ def main() -> int:
     repo = args.repo.resolve()
     catalog_path = args.catalog or repo / ".github/agent-tests/catalog.json"
     catalog = load_catalog(catalog_path)
-    targets = validate_targets(catalog, args.suite, args.targets, repo)
-    validate_platform(catalog, args.suite, args.platform)
-    validate_dispatch(catalog, args.suite, args.dispatch)
+    if fixed_ascend_a5_ci(args.platform):
+        # 950 / A5 agent runners ignore the selected suite and run the full A5 workflow.
+        suite = ASCEND_A5_CI_SUITE
+        dispatch = ASCEND_A5_CI_DISPATCH
+        targets = validate_fixed_targets(load_ascend_a5_ci_targets(repo / ASCEND_A5_CI_WORKFLOW), repo)
+        modes = [dispatch]
+        print(
+            "agent-ci: 950/ascend-a5 runner; ignoring selected scope and running "
+            ".github/workflows/ascend-a5-ci.yml",
+            file=sys.stderr,
+        )
+    else:
+        suite = args.suite
+        dispatch = args.dispatch
+        targets = validate_targets(catalog, suite, args.targets, repo)
+        validate_platform(catalog, suite, args.platform)
+        modes = validate_dispatch(catalog, suite, dispatch)
     if args.validate_only:
         print(json.dumps({
             "valid": True,
             "platform": args.platform,
-            "suite": args.suite,
+            "suite": suite,
             "targets": targets,
-            "dispatch": args.dispatch,
+            "dispatch": dispatch,
         }))
         return 0
     if not args.results or not args.metadata:
@@ -169,10 +286,13 @@ def main() -> int:
         "base_sha": os.environ.get("FLA_AGENT_BASE_SHA"),
         "head_sha": os.environ.get("FLA_AGENT_HEAD_SHA"),
         "platform": args.platform,
-        "suite": args.suite,
-        "dispatch": args.dispatch,
+        "suite": suite,
+        "dispatch": dispatch,
+        "targets": targets,
     }
-    summary = run_targets(catalog, repo, args.platform, args.suite, targets, args.dispatch, args.results)
+    summary = run_targets(
+        catalog, repo, args.platform, suite, targets, dispatch, args.results, modes=modes,
+    )
     metadata.update({"status": "invalid_or_failed" if summary["failures"] else "passed", **summary})
     if summary["failures"]:
         metadata["error"] = "; ".join(summary["failures"])

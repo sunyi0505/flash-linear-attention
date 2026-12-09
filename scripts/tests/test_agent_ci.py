@@ -118,6 +118,39 @@ class AgentCITest(unittest.TestCase):
         with self.assertRaises(agent_ci.AgentCIError):
             agent_ci.validate_platform(self.catalog, "ops", "amd-mi300")
 
+    def test_ascend_a5_uses_fixed_ci_scope(self):
+        self.assertTrue(agent_ci.fixed_ascend_a5_ci("ascend-a5"))
+        self.assertFalse(agent_ci.fixed_ascend_a5_ci("ascend-a2"))
+        self.assertFalse(agent_ci.fixed_ascend_a5_ci("h100"))
+        repo = Path(__file__).parents[2]
+        workflow = repo / agent_ci.ASCEND_A5_CI_WORKFLOW
+        workflow_text = workflow.read_text()
+        targets = agent_ci.load_ascend_a5_ci_targets(workflow)
+        self.assertTrue(targets)
+        for target in targets:
+            self.assertIn(target, workflow_text)
+            self.assertTrue(target.startswith("tests/"))
+        self.assertEqual(agent_ci.validate_fixed_targets(targets, repo), targets)
+
+    def test_parses_pytest_targets_from_workflow_step(self):
+        workflow = self.repo / "ascend-a5-ci.yml"
+        workflow.write_text(
+            "jobs:\n"
+            "  test:\n"
+            "    steps:\n"
+            "      - name: Run non-CP tests\n"
+            "        run: |\n"
+            "          pytest -s -v --exitfirst -n 8 --dist load \\\n"
+            "            tests/utils \\\n"
+            "            tests/ops/test_cache.py\n"
+            "      - name: Save cache\n"
+            "        run: echo no\n"
+        )
+        self.assertEqual(
+            agent_ci.load_ascend_a5_ci_targets(workflow),
+            ["tests/utils", "tests/ops/test_cache.py"],
+        )
+
     def test_repository_catalog_supports_targeted_ascend_a5_suites(self):
         catalog = agent_ci.load_catalog(Path(__file__).parents[2] / ".github/agent-tests/catalog.json")
         for suite in ("ops", "modules", "cp", "top-level", "op-utils", "utils", "benchmarks"):
