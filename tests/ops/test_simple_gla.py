@@ -23,6 +23,39 @@ from fla.ops.simple_gla.parallel import parallel_simple_gla
 from fla.utils import IS_NPU, assert_close, device
 
 
+@pytest.mark.skipif(not IS_NPU, reason='Requires Ascend kernels')
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('states_in_fp32', [True, False])
+def test_chunk_bwd_dqkwg_state_gradient_range(dtype, states_in_fp32):
+    from fla.ops.common.backends.triton_ascend.chunk_o import chunk_bwd_dqkwg_npu
+
+    # BT=256 forces the fallback path. The final dk fits fp16 even when dh does not.
+    q = torch.zeros(1, 256, 1, 16, dtype=dtype, device=device)
+    v = torch.zeros_like(q)
+    v[..., 0] = 0.25
+    state_dtype = torch.float32 if states_in_fp32 else dtype
+    h = torch.zeros(1, 1, 1, 16, 16, dtype=state_dtype, device=device)
+    dh_value = 131072.0 if states_in_fp32 else 32768.0
+    dh = torch.full_like(h, dh_value)
+    g = torch.zeros(1, 256, 1, dtype=torch.float32, device=device)
+
+    dq, dk, dw, dg = chunk_bwd_dqkwg_npu(
+        q=q,
+        k=torch.zeros_like(q),
+        v=v,
+        do=torch.zeros_like(v),
+        h=h,
+        dh=dh,
+        g=g,
+        chunk_size=256,
+    )
+
+    torch.testing.assert_close(dq, torch.zeros_like(dq), rtol=0, atol=0)
+    torch.testing.assert_close(dk, torch.full_like(dk, dh_value * 0.25), rtol=0, atol=0)
+    torch.testing.assert_close(dg, torch.zeros_like(g), rtol=0, atol=0)
+    assert dw is None
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'dtype'),
     [
