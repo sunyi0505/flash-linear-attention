@@ -95,8 +95,8 @@ def summarize_kernel_details(
     if kernel_filter:
         targets = [r for r in rows if kernel_filter in r.get("Name", "")]
         if not targets:
-            print(f"[analyze] no kernel Name containing {kernel_filter!r}; showing top by duration")
-            targets = rows
+            print(f"[analyze] no kernel Name containing {kernel_filter!r}; no unrelated kernels displayed")
+            return
     else:
         targets = rows
 

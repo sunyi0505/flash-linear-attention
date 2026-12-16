@@ -41,7 +41,34 @@ python .agents/skills/fla-ascend-performance/scripts/analyze_profile.py \
   profile/my_op-npu/my_op_profiling_TIMESTAMP --kernel-filter my_kernel --top-k 20
 ```
 
-`--kernel-filter` applies to kernel details. If no name matches, the analyzer displays the top kernels instead; confirm the printed names before attributing metrics to the target.
+`--kernel-filter` applies only to displayed kernel details, not collection. If no name matches, the analyzer reports the mismatch without displaying unrelated kernel details. The operation summary still describes the collected workload.
+
+## Operator-scoped collection
+
+When an operator is specified, pass its exact name as `--op-name` to both `profile_npu.py` and `simulate_npu.py`. They use the same workload loader. Define either `prepare_workload(op_name)`, which prepares just that operator's inputs and returns a zero-argument callable, or a `workloads` dictionary mapping exact names to callables. A specified name never falls back to the default `workload()`. Without `--op-name`, the existing single `workload()` interface remains available.
+
+Prefer lazy preparation for workload files supporting multiple operators:
+
+```python
+def prepare_workload(op_name):
+    if op_name != "l2norm":
+        raise ValueError(f"Unknown operator: {op_name}")
+    import torch
+    from fla.modules.norm.l2norm import l2norm
+
+    x = torch.randn(1024, 128, device="npu", dtype=torch.bfloat16)
+
+    def selected_workload():
+        return l2norm(x)
+
+    return selected_workload
+```
+
+Collect with `profile_npu.py --op-name l2norm --exec-file path/to/workload.py` plus the normal profiling options. Use the identical selector and source for simulation, adding a concrete `--kernel-name` from that isolated trace. An operator can comprise several required internal kernels; profile the operator as a unit and simulate its target kernels separately. Do not infer kernel ownership solely from a substring or exclude required internal stages.
+
+The installed `torch_npu` profiler has no operator-name whitelist in `_ExperimentalConfig`; isolation happens through the selected callable and the capture window. Input preparation and reference computation belong outside that callable, and the collector synchronizes before opening the profiler and before advancing steps. Do not run model forwards, unrelated operators, reference comparisons, random input generation, or all-operator loops inside the capture window. Source files and factories must also avoid unrelated kernel launches during simulation setup, especially where names overlap with the target. The loader selects the callable; it does not sandbox arbitrary workload code or automatically split a model.
+
+Validate captured names against the selected operator and its dependencies. If unrelated work appears, isolate its setup or construct a smaller workload and recollect; filtering exported CSVs does not meet the collection requirement. A missing target or uncertain kernel ownership requires investigation rather than broader capture.
 
 ## Choosing metrics
 
@@ -59,7 +86,7 @@ Available metric names depend on the installed `torch_npu`; the collector report
 
 ## Diagnosis
 
-Start with total duration in `op_statistic.csv`, then inspect the dominant kernel in `kernel_details.csv`. Pipe activity alone does not establish the bottleneck.
+Start with total duration in `op_statistic.csv`, then inspect the dominant kernel in `kernel_details.csv`. Correlate these hardware measurements with matching [simulator instructions and timelines](simulator.md) before confirming a bottleneck. Pipe activity alone does not establish the bottleneck. The following entries suggest investigations, not proven causes or permission to optimize. Follow the main skill's workflow to verify each cause separately, optimize only confirmed items, and validate each change with correctness, hardware timing, profiling, and simulation before proceeding to the next item.
 
 | Evidence                                               | Check next                                                                                                   |
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |

@@ -27,8 +27,9 @@ import torch
 from my_mod import op
 from fla.utils import device
 x = torch.randn(1024, 1024, device=device, dtype=torch.bfloat16, requires_grad=True)
+dy = torch.ones_like(x)
 def workload():
-    y = op(x); y.backward(torch.ones_like(y))
+    y = op(x); y.backward(dy)
 '
 """
 
@@ -36,7 +37,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
 import time
 from collections.abc import Callable
 
@@ -93,6 +93,7 @@ def profile_callable(
     wait → warmup → active steps. Call ``prof.step()`` once per iteration.
     Default loop count is ``(wait + warmup + active) * repeat`` (plus skip_first).
     """
+    import torch
     import torch_npu
 
     if out_dir is None:
@@ -110,6 +111,8 @@ def profile_callable(
         aic_metrics=metrics,
     )
 
+    # drain input preparation before the collection window opens
+    torch.npu.synchronize()
     with torch_npu.profiler.profile(
         activities=[
             torch_npu.profiler.ProfilerActivity.CPU,
@@ -129,6 +132,7 @@ def profile_callable(
     ) as prof:
         for _ in range(steps):
             fn()
+            torch.npu.synchronize()
             prof.step()
 
     print(f"[profile_npu] trace written to {trace_dir}")
@@ -138,9 +142,10 @@ def profile_callable(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generic Ascend NPU profiler. Provide a Python snippet that defines workload().",
+        description="Generic Ascend NPU profiler. Define workload() or select an isolated workload with --op-name.",
     )
     parser.add_argument("--name", default="npu_op", help="Trace directory prefix")
+    parser.add_argument("--op-name", help="Exact isolated operator workload to select; never falls back to workload()")
     parser.add_argument(
         "--out-dir",
         default=None,
@@ -184,21 +189,17 @@ def main(argv: list[str] | None = None) -> int:
     if not args.exec_src and not args.exec_file:
         parser.error("Provide --exec or --exec-file that defines workload()")
 
-    g: dict = {"__name__": "__profile_workload__"}
-    if args.exec_file:
-        with open(args.exec_file, encoding="utf-8") as f:
-            src = f.read()
-        # Allow relative imports from the file's directory.
-        sys.path.insert(0, os.path.dirname(os.path.abspath(args.exec_file)))
-        exec(compile(src, args.exec_file, "exec"), g, g)
-    else:
-        exec(compile(args.exec_src, "<--exec>", "exec"), g, g)
+    from npu_workload import load_workload
 
-    if "workload" not in g or not callable(g["workload"]):
-        raise SystemExit("Snippet must define a callable workload()")
+    try:
+        workload = load_workload(args.exec_file, args.exec_src, args.op_name)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.op_name:
+        print(f"[profile_npu] collecting isolated operator: {args.op_name}")
 
     trace_dir = profile_callable(
-        g["workload"],
+        workload,
         name=args.name,
         out_dir=args.out_dir,
         aic_metrics=args.metrics,
