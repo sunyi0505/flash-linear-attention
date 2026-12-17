@@ -59,3 +59,9 @@ Use the [diagnosis table](references/reference.md#diagnosis) to choose the next 
 Run kernel comparisons and the affected operator/layer tests, including supported gradients, variable lengths, optional inputs, and boundary shapes. Keep NaN poisoning enabled and confirm that dispatch exercises the changed path. Run the full relevant correctness gate before reporting a speedup; a `--gate-k` subset is an iteration check.
 
 Compare synchronized forward and forward/backward latency on the same NPU, then repeat the relevant profiler collection. Report the timing change, the metrics that explain it, any compiler limitation encountered, and untested cases. If the expected metrics do not change, revisit the diagnosis before adding another optimization.
+
+## 7. Finalize and clean intermediate artifacts
+
+After optimization finishes, including an unsuccessful or explicitly stopped optimization, finish the final findings and validation record before cleanup. For every run whose answer was delete-after-optimization, delete all task-generated intermediate artifacts: profiling traces, simulator captures, compiler dumps and task-local caches, source snapshots, copied workloads, logs, and temporary analysis/experiment files. Include baseline, candidate, failed, and rejected runs. Preserve final code and the final report; state that raw evidence was deleted by request.
+
+Use [the run cleanup tool](scripts/cleanup_simulation.py) with exact recorded profiling/simulation run paths and `--optimization-finished`; it removes only runs explicitly marked for cleanup. Remove separately recorded temporary analysis artifacts within their own task-owned paths. Never delete shared parents, pre-existing data, original workload files, the user's sources, or a shared compiler cache. Retain runs marked for retention. Report cleanup completion and any paths that could not be deleted; do not silently leave pending cleanup at the end of the task.
