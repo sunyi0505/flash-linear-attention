@@ -4,11 +4,12 @@ Use this reference for collection options, CSV interpretation, and choosing the 
 
 ## Collection and analysis
 
-Run the scripts from the active NPU environment. `profile_npu.py` accepts a workload file or inline source defining `workload()`. It executes that callable repeatedly, so initialize reusable inputs outside the callable and make repeated forward/backward calls valid.
+Run the scripts from the active NPU environment. `profile_npu.py` accepts a workload file or inline source. Use `prepare_workload(op_name)` for a selected operator; a standalone `workload()` is also supported without `--op-name`. The profiler executes the selected callable repeatedly, so initialize reusable inputs outside it and make repeated forward/backward calls valid. These commands assume the recorded retention choice is retain; substitute `--no-keep-artifacts` when deletion was requested.
 
 ```bash
 python .agents/skills/fla-ascend-performance/scripts/profile_npu.py \
-  --name my_op --out-dir profile/my_op-npu \
+  --name l2norm --op-name l2norm --out-dir profile/l2norm-npu \
+  --seed 2026 --device 0 --keep-artifacts \
   --metrics PipeUtilization --analyze --exec-file path/to/workload.py
 ```
 
@@ -34,7 +35,7 @@ my_op_profiling_TIMESTAMP/
         └── kernel_details.csv
 ```
 
-Pass that exact run directory when analyzing an existing trace. The analyzer takes the first matching CSV under the supplied directory, so a parent containing several runs can select an older result.
+The run also contains `metadata.json`; CLI runs save `workload_source.py`. Pass that exact run directory when analyzing an existing trace. The analyzer takes the first matching CSV under the supplied directory, so a parent containing several runs can select an older result.
 
 ```bash
 python .agents/skills/fla-ascend-performance/scripts/analyze_profile.py \
@@ -42,6 +43,43 @@ python .agents/skills/fla-ascend-performance/scripts/analyze_profile.py \
 ```
 
 `--kernel-filter` applies to kernel details. If no name matches, the analyzer displays the top kernels instead; confirm the printed names before attributing metrics to the target.
+
+## Operator-scoped collection
+
+When an operator is specified, pass its exact name as `--op-name` to `profile_npu.py`. The workload loader selects the isolated callable. Define either `prepare_workload(op_name)`, which prepares just that operator's inputs and returns a zero-argument callable, or a `workloads` dictionary mapping exact names to callables. A specified name never falls back to the default `workload()`. Without `--op-name`, the existing single `workload()` interface remains available.
+
+Prefer lazy preparation for workload files supporting multiple operators:
+
+```python
+def prepare_workload(op_name):
+    if op_name != "l2norm":
+        raise ValueError(f"Unknown operator: {op_name}")
+    import torch
+    from fla.modules.norm.l2norm import l2norm
+
+    x = torch.randn(1024, 128, device="npu", dtype=torch.bfloat16)
+
+    def selected_workload():
+        return l2norm(x)
+
+    return selected_workload
+```
+
+Save this example as the workload file used by the collector. For backward collection, prepare `x` with `requires_grad=True` and preallocate `dy` in the factory; inside the callable clear `x.grad`, build a fresh forward graph, and call `y.backward(dy)`. Do not place reference calculations or random generation inside the callable.
+
+Collect with `profile_npu.py --op-name l2norm --exec-file path/to/workload.py` plus the normal profiling options. An operator can comprise several required internal kernels; profile the operator as a unit. Do not infer kernel ownership solely from a substring or exclude required internal stages.
+
+The collector accepts `--seed`, `--device` (logical index), and `--visible-devices`; record these values with the results. Keep workload shapes, dtypes, layouts, optional inputs, and numeric flags fixed as well: equal seeds alone do not reproduce arbitrary Python/NumPy randomness or data-dependent setup. Record these workload-specific settings with the results. Do not override the selected device or seed in the workload.
+
+The collector CLI records run metadata and the task's explicit retention choice. Keep each printed run path, including failed runs, until final validation and reporting. Existing library callers of `profile_callable()` remain noninteractive and must track their own task retention policy unless they supply run metadata.
+
+Use the same explicit `--task-id` across related profiling runs, and label each with `--role baseline`, `--role candidate`, or `--role validation`. Without a task identifier each run defaults to its own directory name. Manifests record the workload SHA-256, git revision/dirty state, best-effort software versions, runtime device information, retention authorization, collection status, report-validation status, and exact artifact paths. Missing environment information remains unavailable; record it manually when required. Workload shapes and options still belong in the workload and final report.
+
+CLI profiling requires a nonempty `kernel_details.csv`. Library profiling records report-validation failure without raising solely for missing reports, preserving its existing collection semantics. Collection completion is not a substitute for reviewing evidence or confirming kernel identity.
+
+The installed `torch_npu` profiler has no operator-name whitelist in `_ExperimentalConfig`; isolation happens through the selected callable and the capture window. Input preparation and reference computation belong outside that callable, and the collector synchronizes before opening the profiler and before advancing steps. Do not run model forwards, unrelated operators, reference comparisons, random input generation, or all-operator loops inside the capture window. The loader selects the callable; it does not sandbox arbitrary workload code or automatically split a model.
+
+Validate captured names against the selected operator and its dependencies. If unrelated work appears, isolate its setup or construct a smaller workload and recollect; filtering exported CSVs does not meet the collection requirement. A missing target or uncertain kernel ownership requires investigation rather than broader capture.
 
 ## Choosing metrics
 

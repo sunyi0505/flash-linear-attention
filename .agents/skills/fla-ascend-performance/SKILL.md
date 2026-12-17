@@ -11,17 +11,26 @@ Keep collection, analysis, and benchmarks in the active Python/NPU environment. 
 
 ## 1. Establish the baseline
 
+At the start of an optimization task, ask once whether to retain intermediate artifacts after optimization, unless the user has already specified the choice for this task. Use a structured question with retain and delete-after-optimization choices, record the answer as the task's retention policy, and reuse it for all baseline collections, experiments, retries, and intermediate validation. Do not ask again within the same task unless the user changes the policy. Ask again when starting a separate optimization task.
+
 Locate the public entry, dispatch route, and Ascend kernel. Record the supported inputs and production workloads, baseline commit, and synchronized latency. Preserve the public API, validated algorithm, reference, and tolerances. Confirm the intended NPU kernel runs; a Torch fallback must not hide an unsupported path or kernel bug.
 
 ## 2. Collect a trace
 
-Use the existing collector instead of duplicating profiler setup. Run from the repository root; the workload file initializes its inputs and defines a repeatable `workload()` callable.
+Apply the task's recorded retention policy without prompting during collection or intermediate validation. Preview-only commands do not collect artifacts. For every collector CLI invocation, pass the saved policy explicitly as `--keep-artifacts` or `--no-keep-artifacts` so repeated and background processes do not prompt or wait for terminal input.
+
+Track the exact artifact directories for every run, including failed and rejected experiments, and record the task's retention policy in run metadata. Keep generated files in task-owned locations. A delete-after-optimization choice still requires collecting debug artifacts and snapshots and retaining them through all analysis and validation; it does not disable collection or permit premature deletion.
+
+When the user specifies an operator, scope profiling to that operator before collecting. Pass the same exact `--op-name` to the collector and provide an isolated workload through `prepare_workload(op_name)` or `workloads[op_name]`. A missing target must fail; never fall back to an all-operator workload, model forward, or benchmark sweep. Prepare only the selected operator's inputs outside collection, preallocate gradients and references, and drain setup work before profiling. The measured callable contains only that operator and its requested backward path; its required internal kernels remain in scope. See [operator selection](references/reference.md#operator-scoped-collection).
+
+Use the existing collector instead of duplicating profiler setup. Run from the repository root; use the isolated factory in [the workload example](references/reference.md#operator-scoped-collection). The following example assumes the task's recorded choice is retain; use `--no-keep-artifacts` instead if deletion was requested. Record the seed, logical device, visibility, and workload settings for reproducible profiling.
 
 ```bash
 python .agents/skills/fla-ascend-performance/scripts/profile_npu.py \
-  --name my_op --out-dir profile/my_op-npu \
+  --name l2norm --op-name l2norm --out-dir profile/l2norm-npu \
+  --seed 2026 --device 0 --keep-artifacts \
   --metrics PipeUtilization --analyze \
-  --kernel-filter my_kernel --exec-file path/to/workload.py
+  --kernel-filter l2norm --exec-file path/to/workload.py
 ```
 
 One run collects one `aic_metrics` set. Start with `PipeUtilization`; collect `MemoryUB` separately when UB bandwidth is relevant. The default schedule is one warmup step and one active step. Warm the workload enough to exclude compilation from the measurement.

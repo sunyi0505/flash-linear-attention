@@ -27,8 +27,9 @@ import torch
 from my_mod import op
 from fla.utils import device
 x = torch.randn(1024, 1024, device=device, dtype=torch.bfloat16, requires_grad=True)
+dy = torch.ones_like(x)
 def workload():
-    y = op(x); y.backward(torch.ones_like(y))
+    y = op(x); y.backward(dy)
 '
 """
 
@@ -39,6 +40,17 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
+
+from run_metadata import (
+    REPO,
+    add_run_arguments,
+    new_manifest,
+    retention_choice,
+    runtime_device_info,
+    save_manifest,
+    validate_reports,
+)
 
 
 def _resolve_aic_metrics(name: str):
@@ -71,7 +83,7 @@ def _resolve_aic_metrics(name: str):
     return getattr(metrics, attr)
 
 
-def profile_callable(
+def _collect_profile(
     fn: Callable[[], None],
     *,
     name: str = "npu_op",
@@ -86,6 +98,7 @@ def profile_callable(
     steps: int | None = None,
     record_shapes: bool = True,
     with_modules: bool = True,
+    trace_dir: str | None = None,
 ) -> str:
     """Run ``fn`` under torch_npu.profiler and return the trace directory.
 
@@ -93,12 +106,13 @@ def profile_callable(
     wait → warmup → active steps. Call ``prof.step()`` once per iteration.
     Default loop count is ``(wait + warmup + active) * repeat`` (plus skip_first).
     """
+    import torch
     import torch_npu
 
     if out_dir is None:
         out_dir = os.getcwd()
     os.makedirs(out_dir, exist_ok=True)
-    trace_dir = os.path.join(out_dir, f"{name}_profiling_{time.time()}")
+    trace_dir = trace_dir or os.path.join(out_dir, f"{name}_profiling_{time.time()}")
 
     level = getattr(torch_npu.profiler.ProfilerLevel, profiler_level)
     metrics = _resolve_aic_metrics(aic_metrics)
@@ -110,6 +124,8 @@ def profile_callable(
         aic_metrics=metrics,
     )
 
+    # drain input preparation before the collection window opens
+    torch.npu.synchronize()
     with torch_npu.profiler.profile(
         activities=[
             torch_npu.profiler.ProfilerActivity.CPU,
@@ -129,6 +145,7 @@ def profile_callable(
     ) as prof:
         for _ in range(steps):
             fn()
+            torch.npu.synchronize()
             prof.step()
 
     print(f"[profile_npu] trace written to {trace_dir}")
@@ -136,11 +153,80 @@ def profile_callable(
     return trace_dir
 
 
+def profile_callable(
+    fn: Callable[[], None],
+    *,
+    name: str = "npu_op",
+    out_dir: str | None = None,
+    aic_metrics: str = "PipeUtilization",
+    profiler_level: str = "Level1",
+    wait: int = 0,
+    warmup: int = 1,
+    active: int = 1,
+    repeat: int = 1,
+    skip_first: int = 0,
+    steps: int | None = None,
+    record_shapes: bool = True,
+    with_modules: bool = True,
+    trace_dir: str | None = None,
+    metadata: dict | None = None,
+) -> str:
+    """Profile a callable without retention prompts; library runs retain artifacts by default.
+
+    Existing schedule and return semantics are unchanged. CSV availability is recorded,
+    but only the CLI requires nonempty kernel reports to consider collection successful.
+    """
+    trace_dir = trace_dir or str(Path(out_dir or os.getcwd()) / f"{name}_profiling_{time.time()}")
+    path = Path(trace_dir).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    manifest = metadata if metadata is not None else new_manifest("fla-ascend-profiling", path)
+    manifest["paths"]["trace"] = str(path)
+    manifest["profiler"] = {
+        "name": name, "aic_metrics": aic_metrics, "level": profiler_level,
+        "wait": wait, "warmup": warmup, "active": active, "repeat": repeat, "skip_first": skip_first,
+        "steps": steps if steps is not None else skip_first + (wait + warmup + active) * repeat,
+        "record_shapes": record_shapes, "with_modules": with_modules,
+    }
+    save_manifest(manifest)
+    try:
+        import torch
+
+        manifest["runtime_device"] = runtime_device_info(torch)
+        save_manifest(manifest)
+        result = _collect_profile(
+            fn,
+            name=name,
+            out_dir=out_dir,
+            aic_metrics=aic_metrics,
+            profiler_level=profiler_level,
+            wait=wait,
+            warmup=warmup,
+            active=active,
+            repeat=repeat,
+            skip_first=skip_first,
+            steps=steps,
+            record_shapes=record_shapes,
+            with_modules=with_modules,
+            trace_dir=trace_dir,
+        )
+        manifest["runtime_device"] = runtime_device_info(torch)
+        manifest["report_validation"] = validate_reports(path)
+        save_manifest(manifest, status="completed")
+        return result
+    except BaseException as exc:
+        manifest["report_validation"] = validate_reports(path)
+        save_manifest(manifest, status="failed", error=exc)
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generic Ascend NPU profiler. Provide a Python snippet that defines workload().",
+        description="Generic Ascend NPU profiler. Define workload() or select an isolated workload with --op-name.",
     )
     parser.add_argument("--name", default="npu_op", help="Trace directory prefix")
+    parser.add_argument("--repo", type=Path, default=REPO, help="Source repository recorded in the manifest")
+    add_run_arguments(parser)
+    parser.add_argument("--op-name", help="Exact isolated operator workload to select; never falls back to workload()")
     parser.add_argument(
         "--out-dir",
         default=None,
@@ -183,39 +269,70 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.exec_src and not args.exec_file:
         parser.error("Provide --exec or --exec-file that defines workload()")
+    if args.exec_src is not None and args.exec_file is not None:
+        parser.error("Provide exactly one of --exec or --exec-file")
+    if args.device < 0:
+        parser.error("device must be >= 0")
+    if not args.name or Path(args.name).name != args.name or args.name in {".", ".."}:
+        parser.error("name must be a nonempty directory prefix, not a path")
 
-    g: dict = {"__name__": "__profile_workload__"}
-    if args.exec_file:
-        with open(args.exec_file, encoding="utf-8") as f:
-            src = f.read()
-        # Allow relative imports from the file's directory.
-        sys.path.insert(0, os.path.dirname(os.path.abspath(args.exec_file)))
-        exec(compile(src, args.exec_file, "exec"), g, g)
-    else:
-        exec(compile(args.exec_src, "<--exec>", "exec"), g, g)
+    from npu_workload import initialize_runtime, load_workload
 
-    if "workload" not in g or not callable(g["workload"]):
-        raise SystemExit("Snippet must define a callable workload()")
-
-    trace_dir = profile_callable(
-        g["workload"],
-        name=args.name,
-        out_dir=args.out_dir,
-        aic_metrics=args.metrics,
-        profiler_level=args.level,
-        wait=args.wait,
-        warmup=args.warmup,
-        active=args.active,
-        repeat=args.repeat,
-        skip_first=args.skip_first,
-        steps=args.steps,
+    args.keep_artifacts = retention_choice(args.keep_artifacts)
+    source = Path(args.exec_file).read_text(encoding="utf-8") if args.exec_file else args.exec_src
+    run_dir = Path(args.out_dir or os.getcwd()).resolve() / f"{args.name}_profiling_{time.time_ns()}"
+    run_dir.mkdir(parents=True)
+    manifest = new_manifest(
+        "fla-ascend-profiling",
+        run_dir,
+        repo=args.repo,
+        source=source,
+        keep_artifacts=args.keep_artifacts,
+        task_id=args.task_id,
+        role=args.role,
+        seed=args.seed,
+        device=args.device,
+        visible_devices=args.visible_devices if args.visible_devices is not None else os.getenv("ASCEND_RT_VISIBLE_DEVICES"),
+        op_name=args.op_name,
+        exec_file=str(Path(args.exec_file).resolve()) if args.exec_file else None,
     )
+    manifest["paths"]["workload_source"] = str(run_dir / "workload_source.py")
+    save_manifest(manifest)
+    print(f"[profile_npu] run: {run_dir}; metadata: {run_dir / 'metadata.json'}", flush=True)
+    try:
+        (run_dir / "workload_source.py").write_text(source, encoding="utf-8")
+        sys.path.insert(0, str(args.repo.resolve()))
+        torch = initialize_runtime(args.seed, args.device, args.visible_devices)
+        manifest["runtime_device"] = runtime_device_info(torch)
+        save_manifest(manifest)
+        workload = load_workload(args.exec_file, args.exec_src, args.op_name)
+        if args.op_name:
+            print(f"[profile_npu] collecting isolated operator: {args.op_name}")
+        trace_dir = profile_callable(
+            workload,
+            name=args.name,
+            out_dir=args.out_dir,
+            aic_metrics=args.metrics,
+            profiler_level=args.level,
+            wait=args.wait,
+            warmup=args.warmup,
+            active=args.active,
+            repeat=args.repeat,
+            skip_first=args.skip_first,
+            steps=args.steps,
+            trace_dir=str(run_dir),
+            metadata=manifest,
+        )
+        if manifest["report_validation"]["status"] != "passed":
+            raise RuntimeError(f"No nonempty kernel_details.csv under {run_dir}")
+        if args.analyze:
+            from analyze_profile import summarize_trace
 
-    if args.analyze:
-        # Late import so this file stays usable without analyze_profile on PYTHONPATH.
-        from analyze_profile import summarize_trace
-
-        summarize_trace(trace_dir, kernel_filter=args.kernel_filter)
+            summarize_trace(trace_dir, kernel_filter=args.kernel_filter)
+    except BaseException as exc:
+        manifest["report_validation"] = validate_reports(run_dir)
+        save_manifest(manifest, status="failed", error=exc)
+        raise
     return 0
 
 
