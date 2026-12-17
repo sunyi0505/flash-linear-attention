@@ -21,11 +21,39 @@ import csv
 import glob
 import os
 from collections.abc import Iterable
+from math import isfinite
 
 
-def find_csv(trace_dir: str, filename: str) -> str | None:
-    paths = glob.glob(os.path.join(trace_dir, "**", filename), recursive=True)
-    return paths[0] if paths else None
+def find_csv(trace_dir: str, filename: str) -> str:
+    paths = sorted(glob.glob(os.path.join(trace_dir, "**", filename), recursive=True))
+    if not paths:
+        raise FileNotFoundError(f"No {filename} under {trace_dir}")
+    if len(paths) != 1:
+        raise ValueError(f"Multiple {filename} reports; select one exact capture directory:\n" + "\n".join(paths))
+    return paths[0]
+
+
+def read_report(trace_dir: str, filename: str, required: set[str]) -> tuple[str, list[dict]]:
+    path = find_csv(trace_dir, filename)
+    with open(path, newline="", encoding="utf-8-sig") as source:
+        reader = csv.DictReader(source)
+        missing = required - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"Missing columns {sorted(missing)}: {path}")
+        rows = list(reader)
+    if not rows:
+        raise ValueError(f"Empty report: {path}")
+    for row_number, row in enumerate(rows, start=2):
+        if None in row or any(row[column] in (None, "") for column in required):
+            raise ValueError(f"Incomplete or malformed row: {path}:{row_number}")
+        for column in required & {"Duration(us)", "Total Time(us)"}:
+            try:
+                value = float(row[column])
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"Invalid {column}: {path}:{row_number}") from exc
+            if not isfinite(value) or value < 0:
+                raise ValueError(f"Invalid {column}: {path}:{row_number}")
+    return path, rows
 
 
 def _pick_cols(keys: Iterable[str], *needles: str) -> list[str]:
@@ -47,23 +75,9 @@ def _nonzero_vals(row: dict, cols: list[str]) -> dict:
 
 
 def summarize_op_statistic(trace_dir: str, top_k: int = 15) -> None:
-    path = find_csv(trace_dir, "op_statistic.csv")
-    if not path:
-        print(f"[analyze] no op_statistic.csv under {trace_dir}")
-        return
-    with open(path, newline="") as f:
-        rows = list(csv.DictReader(f))
-    if not rows:
-        print(f"[analyze] empty op_statistic.csv: {path}")
-        return
+    path, rows = read_report(trace_dir, "op_statistic.csv", {"OP Type", "Total Time(us)"})
 
-    def _total(r):
-        try:
-            return float(r.get("Total Time(us)", 0) or 0)
-        except ValueError:
-            return 0.0
-
-    rows = sorted(rows, key=_total, reverse=True)
+    rows = sorted(rows, key=lambda row: float(row["Total Time(us)"]), reverse=True)
     print(f"\n=== op_statistic top {top_k} ({path}) ===")
     print(f"{'OP Type':<48} {'Core':<16} {'Count':>6} {'Total(us)':>12} {'Ratio%':>8}")
     for r in rows[:top_k]:
@@ -81,32 +95,17 @@ def summarize_kernel_details(
     kernel_filter: str | None = None,
     top_k: int = 20,
 ) -> None:
-    path = find_csv(trace_dir, "kernel_details.csv")
-    if not path:
-        print(f"[analyze] no kernel_details.csv under {trace_dir}")
-        return
-    with open(path, newline="") as f:
-        rows = list(csv.DictReader(f))
-    if not rows:
-        print(f"[analyze] empty kernel_details.csv: {path}")
-        return
+    path, rows = read_report(trace_dir, "kernel_details.csv", {"Name", "Duration(us)"})
 
     keys = list(rows[0].keys())
     if kernel_filter:
         targets = [r for r in rows if kernel_filter in r.get("Name", "")]
         if not targets:
-            print(f"[analyze] no kernel Name containing {kernel_filter!r}; showing top by duration")
-            targets = rows
+            raise ValueError(f"No kernel Name containing {kernel_filter!r}: {path}")
     else:
         targets = rows
 
-    def _dur(r):
-        try:
-            return float(r.get("Duration(us)", 0) or 0)
-        except ValueError:
-            return 0.0
-
-    targets = sorted(targets, key=_dur, reverse=True)[:top_k]
+    targets = sorted(targets, key=lambda row: float(row["Duration(us)"]), reverse=True)[:top_k]
 
     # PipeUtilization groups
     groups = {
@@ -128,7 +127,6 @@ def summarize_kernel_details(
     if not groups:
         print("  (no pipe/UB metric columns; re-profile with --metrics PipeUtilization or MemoryUB)")
         print(f"  available columns: {keys}")
-        return
 
     for r in targets:
         name = r.get("Name", "?")
@@ -149,6 +147,12 @@ def summarize_trace(
     """Print op_statistic + kernel_details summary for a profiling run."""
     if not os.path.isdir(trace_dir):
         raise FileNotFoundError(trace_dir)
+    if top_k < 1:
+        raise ValueError("top_k must be >= 1")
+    op_path = find_csv(trace_dir, "op_statistic.csv")
+    kernel_path = find_csv(trace_dir, "kernel_details.csv")
+    if os.path.dirname(os.path.realpath(op_path)) != os.path.dirname(os.path.realpath(kernel_path)):
+        raise ValueError(f"Reports belong to different captures; select one exact capture:\n{op_path}\n{kernel_path}")
     summarize_op_statistic(trace_dir, top_k=min(top_k, 15))
     summarize_kernel_details(trace_dir, kernel_filter=kernel_filter, top_k=top_k)
 
@@ -159,7 +163,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kernel-filter", default=None, help="Substring match on kernel Name")
     parser.add_argument("--top-k", type=int, default=20)
     args = parser.parse_args(argv)
-    summarize_trace(args.trace_dir, kernel_filter=args.kernel_filter, top_k=args.top_k)
+    try:
+        summarize_trace(args.trace_dir, kernel_filter=args.kernel_filter, top_k=args.top_k)
+    except (OSError, ValueError, csv.Error) as exc:
+        parser.exit(1, f"Error: {exc}\n")
     return 0
 
 

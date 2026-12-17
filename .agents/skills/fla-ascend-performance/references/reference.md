@@ -34,14 +34,14 @@ my_op_profiling_TIMESTAMP/
         └── kernel_details.csv
 ```
 
-Pass that exact run directory when analyzing an existing trace. The analyzer takes the first matching CSV under the supplied directory, so a parent containing several runs can select an older result.
+Pass that exact run directory when analyzing an existing trace. Each report must match uniquely and both reports must belong to the same capture directory: ambiguity or split captures fail instead of being combined silently. For repeated captures, select one exact `ASCEND_PROFILER_OUTPUT` directory per analysis; do not silently pool measurements from different windows.
 
 ```bash
 python .agents/skills/fla-ascend-performance/scripts/analyze_profile.py \
   profile/my_op-npu/my_op_profiling_TIMESTAMP --kernel-filter my_kernel --top-k 20
 ```
 
-`--kernel-filter` applies to kernel details. If no name matches, the analyzer displays the top kernels instead; confirm the printed names before attributing metrics to the target.
+`--kernel-filter` applies only to displayed kernel details, not collection. If no name matches, analysis fails without displaying unrelated kernel details. Missing reports, empty reports, and missing required columns also produce a nonzero CLI exit status. The operation summary still describes the collected workload. Kernel names, durations, and core types remain visible even if optional pipe/UB metrics are absent.
 
 ## Choosing metrics
 
