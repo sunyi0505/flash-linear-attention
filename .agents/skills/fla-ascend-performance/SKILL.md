@@ -34,6 +34,8 @@ Use `op_statistic.csv` to find the dominant operation, then `kernel_details.csv`
 
 Use the [diagnosis table](references/reference.md#diagnosis) to choose the next experiment. Change one relevant factor, then measure whether the expected duration and pipe metrics moved.
 
+Run [the simulator source analyzer](scripts/analyze_simulator.py) for each capture to account for every reported Python line's total cycles, share of attributed cycles, call count, cycles per call, and per-core distribution. Rank these line totals to identify candidate hotspots, then establish their critical-path impact using instructions, waits, timelines, and real-device profiling. Keep Cube/Vector accounting separate and retain unmapped attribution; do not invent zero costs for unreported lines.
+
 ## 4. Optimize within the kernel contract
 
 - Estimate the peak live UB footprint and use `fla.utils.ascend_ub_manager` for device capacity and tiling. Model forward and backward separately; fuse only when the live set fits.
