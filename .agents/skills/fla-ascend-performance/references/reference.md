@@ -97,7 +97,7 @@ Available metric names depend on the installed `torch_npu`; the collector report
 
 ## Diagnosis
 
-Start with total duration in `op_statistic.csv`, then inspect the dominant kernel in `kernel_details.csv`. Pipe activity alone does not establish the bottleneck.
+Start with total duration in `op_statistic.csv`, then inspect the dominant kernel in `kernel_details.csv`. Correlate these hardware measurements with matching [simulator instructions and timelines](simulator.md) before confirming a bottleneck. Pipe activity alone does not establish the bottleneck. The following entries suggest investigations, not proven causes or permission to optimize. Follow the main skill's workflow to verify each cause separately, optimize only confirmed items, and validate each change with correctness, hardware timing, profiling, and simulation before proceeding to the next item.
 
 | Evidence                                               | Check next                                                                                                   |
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
